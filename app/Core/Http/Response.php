@@ -18,18 +18,36 @@ class Response
         ], $status);
     }
 
-    public static function fail(string $code, string $message, int $status = 400, ?array $meta = null): void
+    public static function fail(string $code, string $message, int $status = 400, ?array $meta = null, ?\Throwable $throwable = null): void
     {
- 
+        $error = [
+            'code' => $code,
+            'message' => $message,
+            'meta' => $meta,
+        ];
+
+        if ($throwable !== null) {
+            $origin = self::resolveThrowableOrigin($throwable);
+            $error['file'] = $origin->getFile();
+            $error['line'] = $origin->getLine();
+        }
+
         self::sendJsonResponse([ 
             'ok' => false,
             'data' => null,
-            'error' => [
-                'code' => $code,
-                'message' => $message,
-                'meta' => $meta,
-            ],
+            'error' => $error,
         ], $status);
+    }
+
+    private static function resolveThrowableOrigin(\Throwable $throwable): \Throwable
+    {
+        $origin = $throwable;
+
+        while ($origin->getPrevious() !== null) {
+            $origin = $origin->getPrevious();
+        }
+
+        return $origin;
     }
 
     public static function noContent(): void

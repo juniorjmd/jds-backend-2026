@@ -30,7 +30,7 @@ class DocumentosController
 
             Response::ok($result);
         } catch (\Throwable $e) {
-            Response::fail('LIST_DOCUMENTS_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('LIST_DOCUMENTS_ERROR', $e);
         }
     }
 
@@ -46,7 +46,7 @@ class DocumentosController
 
             Response::ok($result);
         } catch (\Throwable $e) {
-            Response::fail('UPLOAD_DOCUMENT_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('UPLOAD_DOCUMENT_ERROR', $e);
         }
     }
 
@@ -59,7 +59,7 @@ class DocumentosController
 
             Response::ok($result);
         } catch (\Throwable $e) {
-            Response::fail('DOWNLOAD_DOCUMENT_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('DOWNLOAD_DOCUMENT_ERROR', $e);
         }
     }
 
@@ -72,7 +72,7 @@ class DocumentosController
 
             Response::ok($result);
         } catch (\Throwable $e) {
-            Response::fail('DELETE_DOCUMENT_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('DELETE_DOCUMENT_ERROR', $e);
         }
     }
 
@@ -81,7 +81,7 @@ class DocumentosController
         try {
             Response::ok($this->service->getCurrentUserDocuments(false));
         } catch (\Throwable $e) {
-            Response::fail('GET_DOCUMENTOS_USUARIO_ACTUAL_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('GET_DOCUMENTOS_USUARIO_ACTUAL_ERROR', $e);
         }
     }
 
@@ -90,7 +90,7 @@ class DocumentosController
         try {
             Response::ok($this->service->getCurrentUserDocuments(true));
         } catch (\Throwable $e) {
-            Response::fail('GET_DOCUMENTOS_USUARIO_ACTUAL_CAJA_ACTIVA_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('GET_DOCUMENTOS_USUARIO_ACTUAL_CAJA_ACTIVA_ERROR', $e);
         }
     }
 
@@ -99,7 +99,7 @@ class DocumentosController
         try {
             Response::ok($this->service->createCurrentUserDocument());
         } catch (\Throwable $e) {
-            Response::fail('CREAR_DOCUMENTO_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CREAR_DOCUMENTO_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -109,7 +109,7 @@ class DocumentosController
             $establishmentId = (int) $this->request->input('_establecimiento', 0);
             Response::ok($this->service->createCurrentUserPurchaseDocument($establishmentId));
         } catch (\Throwable $e) {
-            Response::fail('CREAR_DOCUMENTO_COMPRA_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CREAR_DOCUMENTO_COMPRA_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -119,7 +119,7 @@ class DocumentosController
             $documentId = (int) $this->request->input('_docActual', 0);
             Response::ok($this->service->changeCurrentUserDocument($documentId));
         } catch (\Throwable $e) {
-            Response::fail('CAMBIAR_DOCUMENTO_ACTIVO_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CAMBIAR_DOCUMENTO_ACTIVO_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -129,7 +129,7 @@ class DocumentosController
             $documentId = (int) $this->request->input('_docActual', 0);
             Response::ok($this->service->changeCurrentUserPurchaseDocument($documentId));
         } catch (\Throwable $e) {
-            Response::fail('CAMBIAR_DOCUMENTO_COMPRA_ACTIVO_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CAMBIAR_DOCUMENTO_COMPRA_ACTIVO_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -138,7 +138,7 @@ class DocumentosController
         try {
             Response::ok($this->service->createExpenseDocument((array) $this->request->input('_arraydatos', [])));
         } catch (\Throwable $e) {
-            Response::fail('CREAR_DOCUMENTO_GASTO_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CREAR_DOCUMENTO_GASTO_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -147,7 +147,7 @@ class DocumentosController
         try {
             Response::ok($this->service->createCreditAbonoDocument((array) $this->request->input('_documentoAbono', [])));
         } catch (\Throwable $e) {
-            Response::fail('ASIGNAR_ABONO_DOCUMENTOS_CREDITO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('ASIGNAR_ABONO_DOCUMENTOS_CREDITO_ERROR', $e);
         }
     }
 
@@ -156,7 +156,7 @@ class DocumentosController
         try {
             Response::ok($this->service->createPayableCreditAbonoDocument((array) $this->request->input('_documentoAbono', [])));
         } catch (\Throwable $e) {
-            Response::fail('ASIGNAR_ABONO_DOCUMENTOS_CREDITO_POR_PAGAR_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('ASIGNAR_ABONO_DOCUMENTOS_CREDITO_POR_PAGAR_ERROR', $e);
         }
     }
 
@@ -165,7 +165,7 @@ class DocumentosController
         try {
             Response::ok($this->service->createDevolucionDocument((array) $this->request->input('_documentoAbono', [])));
         } catch (\Throwable $e) {
-            Response::fail('GENERAR_DOCUMENTOS_DEVOLUCION_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('GENERAR_DOCUMENTOS_DEVOLUCION_ERROR', $e);
         }
     }
 
@@ -174,7 +174,7 @@ class DocumentosController
         try {
             Response::ok($this->service->createNotaDebitoDocument((array) $this->request->input('_documentoAbono', [])));
         } catch (\Throwable $e) {
-            Response::fail('GENERAR_DOCUMENTOS_NOTA_DEBITO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('GENERAR_DOCUMENTOS_NOTA_DEBITO_ERROR', $e);
         }
     }
 
@@ -183,7 +183,7 @@ class DocumentosController
         try {
             Response::ok($this->service->closeInvoiceDocument((int) $this->request->input('_documento', 0)));
         } catch (\Throwable $e) {
-            Response::fail('CERRAR_DOCUMENTO_FACTURA_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CERRAR_DOCUMENTO_FACTURA_ERROR', $e);
         }
     }
 
@@ -192,7 +192,7 @@ class DocumentosController
         try {
             Response::ok($this->service->closeRemisionDocument((int) $this->request->input('_documento', 0)));
         } catch (\Throwable $e) {
-            Response::fail('CERRAR_DOCUMENTO_REMISION_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CERRAR_DOCUMENTO_REMISION_ERROR', $e);
         }
     }
 
@@ -201,7 +201,7 @@ class DocumentosController
         try {
             Response::ok($this->service->sendDocumentToDelivery((int) $this->request->input('_documento', 0)));
         } catch (\Throwable $e) {
-            Response::fail('CAMBIAR_DOCUMENTO_A_ENVIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CAMBIAR_DOCUMENTO_A_ENVIO_ERROR', $e);
         }
     }
 
@@ -210,7 +210,7 @@ class DocumentosController
         try {
             Response::ok($this->service->cancelDocument((int) $this->request->input('_documento', 0)));
         } catch (\Throwable $e) {
-            Response::fail('CANCELAR_DOCUMENTO_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CANCELAR_DOCUMENTO_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -219,7 +219,7 @@ class DocumentosController
         try {
             Response::ok($this->service->convertDocumentToQuotation((int) $this->request->input('_documento', 0)));
         } catch (\Throwable $e) {
-            Response::fail('CREAR_DOCUMENTO_COTIZACION_POR_USUARIO_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CREAR_DOCUMENTO_COTIZACION_POR_USUARIO_ERROR', $e);
         }
     }
 
@@ -228,8 +228,28 @@ class DocumentosController
         try {
             Response::ok($this->service->changeDocumentBox((array) $this->request->input('datos', [])));
         } catch (\Throwable $e) {
-            Response::fail('CAMBIAR_DOCUMENTO_POR_CAJA_ERROR', $e->getMessage(), $this->resolveStatus($e));
+            $this->failFromThrowable('CAMBIAR_DOCUMENTO_POR_CAJA_ERROR', $e);
         }
+    }
+
+    public function getLegacySummary(): void
+    {
+        try {
+            (new Response())
+                ->status(200)
+                ->json(array_merge(['error' => 'ok'], $this->service->getLegacySummary(
+                    (string) $this->request->action(),
+                    $this->request->all()
+                )))
+                ->send();
+        } catch (\Throwable $e) {
+            $this->failFromThrowable('GET_LEGACY_SUMMARY_ERROR', $e);
+        }
+    }
+
+    private function failFromThrowable(string $code, \Throwable $e): void
+    {
+        Response::fail($code, $e->getMessage(), $this->resolveStatus($e), null, $e);
     }
 
     private function resolveStatus(\Throwable $e): int

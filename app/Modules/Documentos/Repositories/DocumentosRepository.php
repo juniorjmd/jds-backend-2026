@@ -30,6 +30,33 @@ class DocumentosRepository extends BaseRepository
         ]);
     }
 
+    public function executeResumenProcedure(string $procedure, array $params): array
+    {
+        $placeholders = [];
+        $bindings = [];
+
+        foreach ($params as $name => $value) {
+            $placeholder = ':' . $name;
+            $placeholders[] = $placeholder;
+            $bindings[$name] = $value;
+        }
+
+        return $this->callProcedure(
+            sprintf('CALL %s(%s)', $procedure, implode(', ', $placeholders)),
+            $bindings
+        );
+    }
+
+    public function findSalesDocumentOrdersByCustomerSearch(string $search): array
+    {
+        $rows = $this->fetchAll(
+            'SELECT orden FROM vw_obj_ventas WHERE identificacionCliente LIKE :search OR clienteNombre LIKE :search',
+            ['search' => '%' . $search . '%']
+        );
+
+        return array_values(array_map(static fn (array $row): int => (int) ($row['orden'] ?? 0), $rows));
+    }
+
     public function createDocumentByUser(int $userId): array
     {
         return $this->callProcedure('CALL crearNuevoDocumento(:usuario)', ['usuario' => $userId]);
@@ -127,10 +154,58 @@ class DocumentosRepository extends BaseRepository
 
     public function cancelDocumentByUser(int $userId, int $documentId): array
     {
-        return $this->callProcedure('CALL cancelarDocumento(:usuario, :documento)', [
-            'usuario' => $userId,
-            'documento' => $documentId,
-        ]);
+        $document = $this->fetchOne(
+            'SELECT orden FROM documentos WHERE usuario = :usuario AND orden = :documento LIMIT 1',
+            [
+                'usuario' => $userId,
+                'documento' => $documentId,
+            ]
+        );
+
+        if ($document === null) {
+            return [[
+                '_result' => -1,
+                'msg' => 'Documento no existe o no pertenece al usuario',
+            ]];
+        }
+
+        $deletedTypeId = $this->resolveDocumentTypeIdByName('eliminado');
+        if ($deletedTypeId <= 0) {
+            return [[
+                '_result' => -1,
+                'msg' => 'No existe el tipo de documento eliminado',
+            ]];
+        }
+
+        $this->execute('SET SQL_SAFE_UPDATES = 0');
+        $this->execute(
+            'UPDATE documentos
+             SET estado = 2,
+                 tipoDocumentoFinal = :tipoDocumentoFinal,
+                 usuario = :usuario
+             WHERE orden = :documento',
+            [
+                'tipoDocumentoFinal' => $deletedTypeId,
+                'usuario' => $userId,
+                'documento' => $documentId,
+            ]
+        );
+
+        $this->execute(
+            "UPDATE documentos_listado_productos
+             SET estado_linea_venta = 'E',
+                 usuario = :usuario
+             WHERE orden = :documento",
+            [
+                'usuario' => $userId,
+                'documento' => $documentId,
+            ]
+        );
+
+        return [[
+            '_result' => 100,
+            'msg' => 'Documento Cancelado con exito',
+        ]];
     }
 
     public function returnProductFromSaleLine(int $lineId): array
@@ -220,13 +295,21 @@ class DocumentosRepository extends BaseRepository
 
     public function updateDocumentTypeByName(int $documentId, string $typeName, bool $touchDateTime = false): bool
     {
-        $sql = 'UPDATE documentos SET documento_odoo = 0, tipoDocumentoFinal = (SELECT id FROM tipos_de_documentos WHERE nombre = :tipo)';
+        $typeId = $this->resolveDocumentTypeIdByName($typeName);
+        if ($typeId <= 0) {
+            return false;
+        }
+
+        $sql = 'UPDATE documentos SET documento_odoo = 0, tipoDocumentoFinal = :tipoDocumentoFinal';
         if ($touchDateTime) {
             $sql .= ', fecha = NOW(), hora = NOW()';
         }
         $sql .= ' WHERE orden = :documento';
 
-        return $this->execute($sql, ['tipo' => $typeName, 'documento' => $documentId]);
+        return $this->execute($sql, [
+            'tipoDocumentoFinal' => $typeId,
+            'documento' => $documentId,
+        ]);
     }
 
     public function updateDocumentCounterByName(int $documentId, string $counterName, bool $touchDateTime = false): bool
@@ -260,10 +343,30 @@ class DocumentosRepository extends BaseRepository
 
     public function updateDocumentToDelivery(int $documentId): bool
     {
+        $typeId = $this->resolveDocumentTypeIdByName('domicilio');
+        if ($typeId <= 0) {
+            return false;
+        }
+
         return $this->execute(
-            "UPDATE documentos SET tipoDocumentoFinal = getIdTipoDocumentoPorNombre('domicilio') WHERE orden = :documento",
-            ['documento' => $documentId]
+            'UPDATE documentos SET tipoDocumentoFinal = :tipoDocumentoFinal WHERE orden = :documento',
+            [
+                'tipoDocumentoFinal' => $typeId,
+                'documento' => $documentId,
+            ]
         );
+    }
+
+    private function resolveDocumentTypeIdByName(string $typeName): int
+    {
+        $row = $this->fetchOne(
+            'SELECT MIN(id) AS id
+             FROM tipos_de_documentos
+             WHERE LOWER(nombre) = LOWER(:tipo)',
+            ['tipo' => $typeName]
+        );
+
+        return (int) ($row['id'] ?? 0);
     }
 
     public function changeDocumentBox(int $boxId, int $userId, int $documentId): bool
