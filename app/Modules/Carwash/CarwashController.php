@@ -22,14 +22,17 @@ class CarwashController
 
     /**
      * Abre una caja para transacciones
-     * Soporta parámetros legacy: caja_motivo, caja_monto_inicial
+     * Soporta parámetros legacy: caja_motivo, caja_monto_inicial, _valorIngresar
      */
     public function openBox(): void
     {
         try {
             $result = $this->service->openBox(
                 motivo: $this->request->input('caja_motivo', ''),
-                initialAmount: (float) $this->request->input('caja_monto_inicial', 0)
+                initialAmount: (float) $this->request->input(
+                    '_valorIngresar',
+                    $this->request->input('valorIngresar', $this->request->input('caja_monto_inicial', 0))
+                )
             );
 
             Response::ok($result);

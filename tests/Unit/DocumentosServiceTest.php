@@ -36,7 +36,9 @@ class DocumentosRepositoryStub extends DocumentosRepository
         private array $documentRows = [],
         private array $documentLines = [],
         private array $documentViews = [],
-        private array $creditMovements = []
+        private array $creditMovements = [],
+        private array $summaryResults = [],
+        private array $customerOrders = []
     ) {
     }
 
@@ -97,6 +99,8 @@ class DocumentosRepositoryStub extends DocumentosRepository
     public function insertCreditMovementAbono(int $creditMovementId, int $userId, float $totalAbonos, int $comprobante): bool { return true; }
     public function insertDebitCreditTransaction(int $accountId, float $debit, float $credit, int $userId, int $operationId, string $origin, int $thirdPartyId): bool { return true; }
     public function insertPaymentReturnTransactionFromMedium(int $mediumId, float $amount, int $fallbackAccountId, int $userId, int $operationId, int $thirdPartyId): bool { return true; }
+    public function executeResumenProcedure(string $procedure, array $params): array { return $this->summaryResults[$procedure] ?? []; }
+    public function findSalesDocumentOrdersByCustomerSearch(string $search): array { return $this->customerOrders; }
 }
 
 class DocumentosServiceTest
@@ -120,7 +124,18 @@ class DocumentosServiceTest
         $this->testCreateExpenseDocumentReturnsDocumentoFinal();
         $this->testCloseInvoiceDocumentReturnsDocumentoFinal();
         $this->testCreateCreditAbonoDocumentReturnsDocumentoFinal();
+        $this->testCreatePayableCreditAbonoDocumentReturnsDocumentoFinal();
+        $this->testCreateDevolucionDocumentReturnsDocumentoFinal();
+        $this->testCreateNotaDebitoDocumentReturnsDocumentoFinal();
+        $this->testCloseRemisionDocumentReturnsDocumentoFinal();
+        $this->testSendDocumentToDeliveryReturnsAffected();
+        $this->testCancelDocumentReturnsAffected();
+        $this->testConvertDocumentToQuotationReturnsDocumentoFinal();
         $this->testChangeDocumentBoxValidatesPayload();
+        $this->testLegacyResumenVentasReturnsLegacyPayload();
+        $this->testLegacyResumenClienteResolvesOrders();
+        $this->testLegacyResumenVentasHorasUsesHourProcedure();
+        $this->testLegacyResumenVentasIgnoresEmptyHours();
 
         $this->printSummary();
         exit($this->failCount === 0 ? 0 : 1);
@@ -433,7 +448,7 @@ class DocumentosServiceTest
 
     private function testChangeDocumentBoxValidatesPayload(): void
     {
-        echo "TEST 13: changeDocumentBox validates payload... ";
+        echo "TEST 20: changeDocumentBox validates payload... ";
 
         try {
             $result = $this->service(true, new DocumentosRepositoryStub())->changeDocumentBox([
@@ -461,6 +476,397 @@ class DocumentosServiceTest
         echo "PASSED: {$this->passCount}/{$total}\n";
         echo "FAILED: {$this->failCount}/{$total}\n";
         echo "===========================\n\n";
+    }
+
+    private function testLegacyResumenVentasReturnsLegacyPayload(): void
+    {
+        echo "TEST 21: getLegacySummary returns legacy payload for ventas... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                summaryResults: [
+                    'sp_resumenVentas' => [[
+                        'resumenVentas' => json_encode([['total' => 120000, 'cantidad' => 4]], JSON_UNESCAPED_UNICODE),
+                    ]],
+                ]
+            );
+
+            $request = new Request('POST', [], [
+                '_fechaInicio' => '2026-04-01',
+                '_fechaFin' => '2026-04-07',
+            ], [], []);
+
+            $service = new DocumentosService($request, new DocumentosServiceAuthContextStub(true), $repository);
+            $result = $service->getLegacySummary('GET_RESUMEN_VENTAS', $request->all());
+
+            if (($result['numdata'] ?? 0) !== 1 || ($result['data'][0]['total'] ?? 0) !== 120000) {
+                throw new \Exception('invalid ventas summary payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testLegacyResumenClienteResolvesOrders(): void
+    {
+        echo "TEST 22: getLegacySummary resolves customer orders... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                summaryResults: [
+                    'sp_resumenVentasCliente' => [[
+                        'resumenVentas' => json_encode([['cliente' => '84455110', 'total' => 50000]], JSON_UNESCAPED_UNICODE),
+                    ]],
+                ],
+                customerOrders: [10, 11]
+            );
+
+            $request = new Request('POST', [], [
+                '_fechaInicio' => '2026-04-01',
+                '_fechaFin' => '2026-04-07',
+                '_idPrd' => '84455110',
+            ], [], []);
+
+            $service = new DocumentosService($request, new DocumentosServiceAuthContextStub(true), $repository);
+            $result = $service->getLegacySummary('GET_RESUMEN_VENTA_CLIENTE', $request->all());
+
+            if (($result['numdata'] ?? 0) !== 1 || ($result['data'][0]['cliente'] ?? '') !== '84455110') {
+                throw new \Exception('invalid cliente summary payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testLegacyResumenVentasHorasUsesHourProcedure(): void
+    {
+        echo "TEST 23: getLegacySummary uses hour procedure when hours are present... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                summaryResults: [
+                    'sp_resumenVentasHoras' => [[
+                        'resumenVentas' => json_encode([['franja' => '08:00:00', 'total' => 33000]], JSON_UNESCAPED_UNICODE),
+                    ]],
+                ]
+            );
+
+            $request = new Request('POST', [], [
+                '_fechaInicio' => '2026-04-01',
+                '_fechaFin' => '2026-04-07',
+                '_horaInicio' => '08:00',
+                '_horaFin' => '10:00',
+            ], [], []);
+
+            $service = new DocumentosService($request, new DocumentosServiceAuthContextStub(true), $repository);
+            $result = $service->getLegacySummary('GET_RESUMEN_VENTAS', $request->all());
+
+            if (($result['data'][0]['franja'] ?? '') !== '08:00:00') {
+                throw new \Exception('hour summary did not use expected procedure');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testLegacyResumenVentasIgnoresEmptyHours(): void
+    {
+        echo "TEST 24: getLegacySummary ignores empty hour filters... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                summaryResults: [
+                    'sp_resumenVentas' => [[
+                        'resumenVentas' => json_encode([['total' => 55000]], JSON_UNESCAPED_UNICODE),
+                    ]],
+                ]
+            );
+
+            $request = new Request('POST', [], [
+                '_fechaInicio' => '2026-04-01',
+                '_fechaFin' => '2026-04-07',
+                '_horaInicio' => '',
+                '_horaFin' => '',
+            ], [], []);
+
+            $service = new DocumentosService($request, new DocumentosServiceAuthContextStub(true), $repository);
+            $result = $service->getLegacySummary('GET_RESUMEN_VENTAS', $request->all());
+
+            if (($result['data'][0]['total'] ?? 0) !== 55000) {
+                throw new \Exception('empty hour filters did not use base summary procedure');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCreatePayableCreditAbonoDocumentReturnsDocumentoFinal(): void
+    {
+        echo "TEST 13: createPayableCreditAbonoDocument returns documentoFinal... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                abonoPayableDocuments: [[
+                    '_result' => 100,
+                    'msg' => 'Abono por pagar creado',
+                    'idIngresado' => 79,
+                ]],
+                documentRows: [
+                    79 => ['objeto' => json_encode(['orden' => 79, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
+                ]
+            );
+
+            $result = $this->service(true, $repository)->createPayableCreditAbonoDocument([
+                'cliente' => 12,
+                'establecimiento' => 3,
+                'listado' => [[
+                    'idDocBase' => 2,
+                    'idProducto' => 'ABONO-CXP',
+                    'nombreProducto' => 'Abono proveedor',
+                    'presioVenta' => 25000,
+                    'id_externo_auxiliar' => 7,
+                ]],
+            ]);
+
+            if (($result['documentId'] ?? 0) !== 79 || ($result['documentoFinal']['orden'] ?? 0) !== 79) {
+                throw new \Exception('invalid payable abono payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCreateDevolucionDocumentReturnsDocumentoFinal(): void
+    {
+        echo "TEST 14: createDevolucionDocument returns documentoFinal... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                devolucionDocuments: [[
+                    '_result' => 100,
+                    'msg' => 'Devolución creada',
+                    'idIngresado' => 81,
+                ]],
+                documentRows: [
+                    81 => ['objeto' => json_encode(['orden' => 81, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
+                ]
+            );
+
+            $result = $this->service(true, $repository)->createDevolucionDocument([
+                'idDocumentoFinal' => 50,
+                'listado' => [[
+                    'id' => 1,
+                    'idProducto' => 'PRD-1',
+                    'nombreProducto' => 'Producto devuelto',
+                    'presioVenta' => 12000,
+                    'porcent_iva' => 19,
+                    'presioSinIVa' => 10084,
+                    'IVA' => 1916,
+                    'cant_devuelta' => 1,
+                    'id_existencia' => 10,
+                ]],
+            ]);
+
+            if (($result['documentId'] ?? 0) !== 81 || ($result['documentoFinal']['orden'] ?? 0) !== 81) {
+                throw new \Exception('invalid devolucion payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCreateNotaDebitoDocumentReturnsDocumentoFinal(): void
+    {
+        echo "TEST 15: createNotaDebitoDocument returns documentoFinal... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                notaDebitoDocuments: [[
+                    '_result' => 100,
+                    'msg' => 'Nota débito creada',
+                    'idIngresado' => 82,
+                ]],
+                documentRows: [
+                    82 => ['objeto' => json_encode(['orden' => 82, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
+                ],
+                documentLines: [
+                    15 => [
+                        'idProducto' => 'PRD-2',
+                        'nombreProducto' => 'Producto ND',
+                        'presioVenta' => 15000,
+                        'porcent_iva' => 19,
+                        'presioSinIVa' => 12605,
+                        'IVA' => 2395,
+                        'id_existencia' => 22,
+                    ],
+                ],
+                documentViews: [
+                    'FAC-1' => [
+                        'nombre' => 'Factura 1',
+                        'descripcion' => 'Factura de prueba',
+                        'orden' => 33,
+                        'cliente' => 8,
+                        'idCCntCPagar' => 99,
+                        'idCCntCajaGeneral' => 100,
+                    ],
+                ],
+                creditMovements: [
+                    33 => ['id' => 444],
+                ]
+            );
+
+            $result = $this->service(true, $repository)->createNotaDebitoDocument([
+                'idDocF' => 'FAC-1',
+                'pdrReturn' => [[
+                    'id' => 15,
+                    'cnt' => 1,
+                ]],
+                'payReturn' => [[
+                    'id' => 5,
+                    'cnt' => 3000,
+                ]],
+                'exedente' => 2000,
+            ]);
+
+            if (($result['documentId'] ?? 0) !== 82 || ($result['documentoFinal']['orden'] ?? 0) !== 82) {
+                throw new \Exception('invalid nota debito payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCloseRemisionDocumentReturnsDocumentoFinal(): void
+    {
+        echo "TEST 16: closeRemisionDocument returns documentoFinal... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                documentRows: [
+                    92 => ['objeto' => json_encode(['orden' => 92, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
+                ]
+            );
+
+            $result = $this->service(true, $repository)->closeRemisionDocument(92);
+
+            if (($result['documentoFinal']['orden'] ?? 0) !== 92) {
+                throw new \Exception('invalid remision close payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testSendDocumentToDeliveryReturnsAffected(): void
+    {
+        echo "TEST 17: sendDocumentToDelivery returns affected... ";
+
+        try {
+            $result = $this->service(true, new DocumentosRepositoryStub())->sendDocumentToDelivery(61);
+
+            if (($result['documentId'] ?? 0) !== 61 || ($result['affected'] ?? 0) !== 1) {
+                throw new \Exception('invalid delivery payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCancelDocumentReturnsAffected(): void
+    {
+        echo "TEST 18: cancelDocument returns affected... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                documentRows: [
+                    63 => ['objeto' => json_encode([
+                        'orden' => 63,
+                        'listado' => [
+                            ['id' => 7, 'estado_linea_venta' => 'A'],
+                            ['id' => 8, 'estado_linea_venta' => 'X'],
+                        ],
+                    ], JSON_UNESCAPED_UNICODE)],
+                ]
+            );
+
+            $result = $this->service(true, $repository)->cancelDocument(63);
+
+            if (($result['documentId'] ?? 0) !== 63 || ($result['affected'] ?? 0) !== 1) {
+                throw new \Exception('invalid cancel payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testConvertDocumentToQuotationReturnsDocumentoFinal(): void
+    {
+        echo "TEST 19: convertDocumentToQuotation returns documentoFinal... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                documentRows: [
+                    64 => ['objeto' => json_encode([
+                        'orden' => 64,
+                        'listado' => [
+                            ['id' => 9, 'estado_linea_venta' => 'A'],
+                        ],
+                    ], JSON_UNESCAPED_UNICODE)],
+                ]
+            );
+
+            $result = $this->service(true, $repository)->convertDocumentToQuotation(64);
+
+            if (($result['documentId'] ?? 0) !== 64 || ($result['documentoFinal']['orden'] ?? 0) !== 64) {
+                throw new \Exception('invalid quotation payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
     }
 }
 

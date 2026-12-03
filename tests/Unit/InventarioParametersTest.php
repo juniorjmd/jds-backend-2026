@@ -59,6 +59,7 @@ class InventarioParametersTest
                 'BUSCAR_PRODUCTO',
                 'BUSCAR_EXISTENCIA_PRODUCTO',
                 'BUSCAR_PRODUCTO_COD_BARRAS',
+                'BUSCAR_PRODUCTO_ODOO',
                 'devolver_producto_venta',
             ];
 
@@ -102,6 +103,7 @@ class InventarioParametersTest
                 'BUSCAR_PRODUCTO',
                 'BUSCAR_EXISTENCIA_PRODUCTO',
                 'BUSCAR_PRODUCTO_COD_BARRAS',
+                'BUSCAR_PRODUCTO_ODOO',
                 'devolver_producto_venta',
             ];
 
@@ -145,6 +147,7 @@ class InventarioParametersTest
                 'getProductById',
                 'getProductExistenceByDocument',
                 'getProductByIdOrBarcode',
+                'searchLegacyOdooProduct',
                 'returnProductSale',
             ];
 
@@ -183,6 +186,7 @@ class InventarioParametersTest
                 'BUSCAR_PRODUCTO',
                 'BUSCAR_EXISTENCIA_PRODUCTO',
                 'BUSCAR_PRODUCTO_COD_BARRAS',
+                'BUSCAR_PRODUCTO_ODOO',
                 'INSERTAR_NUEVO_PRODUCTO',
                 'ACTULIZAR_PRODUCTO',
                 'SET_ACTIVIDAD_DESCUENTO',

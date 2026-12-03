@@ -28,5 +28,6 @@ return [
     'BUSCAR_PRODUCTO' => [InventarioController::class, 'getProductById'],
     'BUSCAR_EXISTENCIA_PRODUCTO' => [InventarioController::class, 'getProductExistenceByDocument'],
     'BUSCAR_PRODUCTO_COD_BARRAS' => [InventarioController::class, 'getProductByIdOrBarcode'],
+    'BUSCAR_PRODUCTO_ODOO' => [InventarioController::class, 'searchLegacyOdooProduct'],
     'devolver_producto_venta' => [InventarioController::class, 'returnProductSale'],
 ];

@@ -23,27 +23,40 @@ class InventarioController
     public function recordStockMove(): void
     {
         try {
-            Response::ok($this->service->recordStockMove(
-                documentId: (int) $this->request->input('id_documento', 0),
-                productId: (int) $this->request->input('id_producto', 0),
-                quantity: (float) $this->request->input('cantidad', 0),
-                movementType: $this->request->input('tipo_movimiento', 'salida')
-            ));
-        } catch (\Exception $e) {
-            Response::fail('STOCK_MOVE_ERROR', $e->getMessage());
+            (new Response())
+                ->status(200)
+                ->json($this->service->recordLegacyStockMove($this->request->all()))
+                ->send();
+        } catch (\Throwable $e) {
+            (new Response())
+                ->status(200)
+                ->json([
+                    'error' => $e->getMessage(),
+                    'msg' => $e->getMessage(),
+                    'data' => [],
+                    'numdata' => 0,
+                ])
+                ->send();
         }
     }
 
     public function recordStockMoveDevolución(): void
     {
         try {
-            Response::ok($this->service->recordStockMoveDevolución(
-                documentId: (int) $this->request->input('id_documento', 0),
-                productId: (int) $this->request->input('id_producto', 0),
-                quantity: (float) $this->request->input('cantidad', 0)
-            ));
-        } catch (\Exception $e) {
-            Response::fail('STOCK_MOVE_DEVOLUCION_ERROR', $e->getMessage());
+            (new Response())
+                ->status(200)
+                ->json($this->service->recordLegacyStockMoveDevolucion($this->request->all()))
+                ->send();
+        } catch (\Throwable $e) {
+            (new Response())
+                ->status(200)
+                ->json([
+                    'error' => $e->getMessage(),
+                    'msg' => $e->getMessage(),
+                    'data' => [],
+                    'numdata' => 0,
+                ])
+                ->send();
         }
     }
 
@@ -233,6 +246,26 @@ class InventarioController
             Response::ok($this->service->returnProductSale($this->request->input('producto_enviado', [])));
         } catch (\Exception $e) {
             Response::fail('DEVOLVER_PRODUCTO_VENTA_ERROR', $e->getMessage());
+        }
+    }
+
+    public function searchLegacyOdooProduct(): void
+    {
+        try {
+            (new Response())
+                ->status(200)
+                ->json($this->service->searchLegacyOdooProduct($this->request->all()))
+                ->send();
+        } catch (\Throwable $e) {
+            (new Response())
+                ->status(200)
+                ->json([
+                    'error' => $e->getMessage(),
+                    'msg' => $e->getMessage(),
+                    'data' => [],
+                    'numdata' => 0,
+                ])
+                ->send();
         }
     }
 

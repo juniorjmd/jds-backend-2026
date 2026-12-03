@@ -372,7 +372,7 @@ final class AuthService
         $loginUrl = $frontUrl !== '' ? $frontUrl . '/login' : '/login';
         $name = (string) ($user['nombreCompleto'] ?? '');
         $login = (string) ($user['Login'] ?? '');
-        $subject = 'Bienvenido a JDS - sofdla.com.co';
+        $subject = 'Bienvenido a JDS - sofdla.net';
         $message = '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Reset password</title></head><body>'
             . '<p>Hola ' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . ',</p>'
             . '<p>Tu cuenta fue actualizada exitosamente.</p>'
@@ -382,7 +382,7 @@ final class AuthService
             . '<p><a href="' . htmlspecialchars($loginUrl, ENT_QUOTES, 'UTF-8') . '">Iniciar sesión</a></p>'
             . '</body></html>';
 
-        $mailFrom = (string) ($_ENV['MAIL_FROM'] ?? 'j.dominguez@sofdla.com.co');
+        $mailFrom = (string) ($_ENV['MAIL_FROM'] ?? 'j.dominguez@sofdla.net');
         $headers = "From: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "Reply-To: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "CC: " . strip_tags($mailFrom) . "\r\n";

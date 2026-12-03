@@ -12,6 +12,7 @@ class DocumentosParametersTest
 
         $this->testDocumentosActionsMapping();
         $this->testRoutesLoadsDocumentosActions();
+        $this->testRoutesKeepDocumentosOwnershipForCreditAbono();
         $this->testDocumentosControllerExists();
         $this->testLegacyParametersFallback();
         $this->testActionDetected();
@@ -44,6 +45,18 @@ class DocumentosParametersTest
                 'CANCELAR_DOCUMENTO_POR_USUARIO',
                 'CREAR_DOCUMENTO_COTIZACION_POR_USUARIO',
                 'CAMBIAR_DOCUMENTO_POR_CAJA',
+                'GET_RESUMEN_VENTA_PRODUCTOS',
+                'GET_RESUMEN_VENTA_CATEGORIAS',
+                'GET_RESUMEN_VENTA_VENDEDOR',
+                'GET_RESUMEN_VENTA_CAJERO',
+                'GET_RESUMEN_VENTA_CLIENTE',
+                'GET_RESUMEN_MOVIMIENTOS_CUENTAS',
+                'GET_RESUMEN_CUENTAS_POR_COBRAR',
+                'GET_RESUMEN_CUENTAS_POR_PAGAR',
+                'GET_RESUMEN_CUENTAS_POR_PAGAR_POR_PROVEEDOR',
+                'GET_RESUMEN_CUENTAS_POR_COBRAR_POR_CLIENTE',
+                'GET_RESUMEN_VENTAS',
+                'GET_RESUMEN_DEVOLUCIONES',
                 'LISTAR_DOCUMENTOS',
                 'SUBIR_DOCUMENTO',
                 'DESCARGAR_DOCUMENTO',
@@ -88,7 +101,7 @@ class DocumentosParametersTest
 
     private function testDocumentosControllerExists(): void
     {
-        echo "TEST 3: DocumentosController has required methods... ";
+        echo "TEST 4: DocumentosController has required methods... ";
 
         try {
             $controller = \App\Modules\Documentos\DocumentosController::class;
@@ -110,6 +123,7 @@ class DocumentosParametersTest
                 'cancelDocument',
                 'convertDocumentToQuotation',
                 'changeDocumentBox',
+                'getLegacySummary',
             ] as $method) {
                 if (!method_exists($controller, $method)) {
                     throw new \Exception("Method $method not found");
@@ -126,7 +140,7 @@ class DocumentosParametersTest
 
     private function testLegacyParametersFallback(): void
     {
-        echo "TEST 4: Documentos accepts legacy parameters... ";
+        echo "TEST 5: Documentos accepts legacy parameters... ";
 
         try {
             $request = new \App\Core\Http\Request('POST', [], [
@@ -155,7 +169,7 @@ class DocumentosParametersTest
 
     private function testActionDetected(): void
     {
-        echo "TEST 5: Action is detected correctly... ";
+        echo "TEST 6: Action is detected correctly... ";
 
         try {
             $request = new \App\Core\Http\Request('POST', [], ['action' => 'CERRAR_DOCUMENTO_FACTURA'], [], []);
@@ -178,6 +192,26 @@ class DocumentosParametersTest
         echo "PASSED: {$this->passCount}/{$total}\n";
         echo "FAILED: {$this->failCount}/{$total}\n";
         echo "===========================\n\n";
+    }
+
+    private function testRoutesKeepDocumentosOwnershipForCreditAbono(): void
+    {
+        echo "TEST 3: Routes keeps credit abono on DocumentosController... ";
+
+        try {
+            $map = \App\Bootstrap\Routes::map();
+            $handler = $map['ASIGNAR_ABONO_DOCUMENTOS_CREDITO'] ?? null;
+
+            if (!is_array($handler) || ($handler[0] ?? null) !== \App\Modules\Documentos\DocumentosController::class) {
+                throw new \Exception('ASIGNAR_ABONO_DOCUMENTOS_CREDITO is not owned by DocumentosController');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
     }
 }
 

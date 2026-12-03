@@ -90,6 +90,46 @@ class DocumentosService
         ];
     }
 
+    public function getLegacySummary(string $action, array $payload): array
+    {
+        $userId = $this->requireAuthenticatedUserId();
+        $config = $this->summaryConfig($action);
+
+        $params = [
+            '_usuario' => $userId,
+            'fechaInicio' => (string) ($payload['_fechaInicio'] ?? ''),
+            'fechaFin' => (string) ($payload['_fechaFin'] ?? ''),
+            'id' => $this->buildLegacySummaryTraceId($userId),
+        ];
+
+        foreach ($config['required'] as $requiredKey) {
+            if (!array_key_exists($requiredKey, $payload) || $payload[$requiredKey] === '' || $payload[$requiredKey] === null) {
+                throw new \RuntimeException('faltan datos necesarios para generar la operacion', 422);
+            }
+        }
+
+        if (!empty($config['usesIdPrd'])) {
+            $params['idPrd'] = $this->normalizeSummaryIdPrd($action, $payload['_idPrd']);
+        }
+
+        if ($action === 'GET_RESUMEN_CUENTAS_POR_PAGAR_POR_PROVEEDOR') {
+            $params['prov'] = (int) $payload['_proveedor'];
+        }
+
+        if ($action === 'GET_RESUMEN_CUENTAS_POR_COBRAR_POR_CLIENTE') {
+            $params['_cliente'] = (int) $payload['_cliente'];
+        }
+
+        if ($action === 'GET_RESUMEN_VENTAS' && isset($payload['_horaInicio'], $payload['_horaFin']) && $payload['_horaInicio'] !== '' && $payload['_horaFin'] !== '') {
+            $params['horaInicio'] = $this->normalizeHour((string) $payload['_horaInicio']);
+            $params['horaFin'] = $this->normalizeHour((string) $payload['_horaFin']);
+        }
+
+        $rows = $this->repository()->executeResumenProcedure($config['procedure'], $params);
+
+        return $this->normalizeLegacySummaryRows($rows, $config['jsonColumn']);
+    }
+
     public function createCurrentUserDocument(): array
     {
         $userId = $this->requireAuthenticatedUserId();
@@ -406,6 +446,7 @@ class DocumentosService
 
         try {
             $documentoFinal = $this->fetchDocumentObject($documentId);
+            //print_r($documentoFinal);
             foreach ((array) ($documentoFinal['listado'] ?? []) as $line) {
                 if (($line['estado_linea_venta'] ?? '') !== 'A') {
                     continue;
@@ -737,5 +778,94 @@ class DocumentosService
     {
         $this->repository ??= new DocumentosRepository();
         return $this->repository;
+    }
+
+    private function summaryConfig(string $action): array
+    {
+        return match ($action) {
+            'GET_RESUMEN_VENTA_PRODUCTOS' => ['procedure' => 'sp_resumenVentasProductos', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin', '_idPrd'], 'usesIdPrd' => true],
+            'GET_RESUMEN_VENTA_CATEGORIAS' => ['procedure' => 'sp_resumenVentasCategorias', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin', '_idPrd'], 'usesIdPrd' => true],
+            'GET_RESUMEN_VENTA_VENDEDOR' => ['procedure' => 'sp_resumenVentasVendedor', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin', '_idPrd'], 'usesIdPrd' => true],
+            'GET_RESUMEN_VENTA_CAJERO' => ['procedure' => 'sp_resumenVentasUsuario', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin', '_idPrd'], 'usesIdPrd' => true],
+            'GET_RESUMEN_VENTA_CLIENTE' => ['procedure' => 'sp_resumenVentasCliente', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin', '_idPrd'], 'usesIdPrd' => true],
+            'GET_RESUMEN_MOVIMIENTOS_CUENTAS' => ['procedure' => 'sp_resumen_movimientos_cuentas', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin', '_idPrd'], 'usesIdPrd' => true],
+            'GET_RESUMEN_CUENTAS_POR_COBRAR' => ['procedure' => 'sp_resumen_cuentas_por_cobrar', 'jsonColumn' => 'resumenCreditoPorCobrar', 'required' => ['_fechaInicio', '_fechaFin'], 'usesIdPrd' => false],
+            'GET_RESUMEN_CUENTAS_POR_PAGAR' => ['procedure' => 'sp_resumen_cuentas_por_pagar', 'jsonColumn' => 'resumenCreditoPorCobrar', 'required' => ['_fechaInicio', '_fechaFin'], 'usesIdPrd' => false],
+            'GET_RESUMEN_CUENTAS_POR_PAGAR_POR_PROVEEDOR' => ['procedure' => 'sp_resumen_cuentas_por_pagar_proveedor', 'jsonColumn' => 'resumenCreditoPorCobrar', 'required' => ['_fechaInicio', '_fechaFin', '_proveedor'], 'usesIdPrd' => false],
+            'GET_RESUMEN_CUENTAS_POR_COBRAR_POR_CLIENTE' => ['procedure' => 'sp_resumen_cuentas_por_cobrar_por_cliente', 'jsonColumn' => 'resumenCreditoPorCobrar', 'required' => ['_fechaInicio', '_fechaFin', '_cliente'], 'usesIdPrd' => false],
+            'GET_RESUMEN_VENTAS' => ['procedure' => $this->hasSummaryHourRange() ? 'sp_resumenVentasHoras' : 'sp_resumenVentas', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin'], 'usesIdPrd' => false],
+            'GET_RESUMEN_DEVOLUCIONES' => ['procedure' => 'sp_resumenDevoluciones', 'jsonColumn' => 'resumenVentas', 'required' => ['_fechaInicio', '_fechaFin'], 'usesIdPrd' => false],
+            default => throw new \RuntimeException("Acción de resumen no soportada: {$action}", 404),
+        };
+    }
+
+    private function normalizeSummaryIdPrd(string $action, mixed $value): mixed
+    {
+        if ($action === 'GET_RESUMEN_VENTA_CLIENTE') {
+            $orders = $this->repository()->findSalesDocumentOrdersByCustomerSearch((string) $value);
+            if ($orders === []) {
+                throw new \RuntimeException('No existe informacion para generar el reporte !!!', 404);
+            }
+
+            return $orders;
+        }
+
+        if ($action === 'GET_RESUMEN_MOVIMIENTOS_CUENTAS') {
+            return is_array($value) ? array_values($value) : [(int) $value];
+        }
+
+        return $value;
+    }
+
+    private function normalizeLegacySummaryRows(array $rows, string $jsonColumn): array
+    {
+        if ($rows === []) {
+            throw new \RuntimeException('Error ejecutando procedimiento : empty result', 500);
+        }
+
+        $decoded = [];
+        foreach ($rows as $row) {
+            if (!isset($row[$jsonColumn])) {
+                continue;
+            }
+
+            $decoded = json_decode((string) $row[$jsonColumn], true);
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                throw new \RuntimeException('Error al decodificar JSON: ' . json_last_error_msg(), 500);
+            }
+            break;
+        }
+
+        if (!is_array($decoded)) {
+            $decoded = [];
+        }
+
+        return [
+            'data' => $decoded,
+            'numdata' => $decoded === [] ? 0 : 1,
+        ];
+    }
+
+    private function normalizeHour(string $value): string
+    {
+        $parts = explode(':', $value);
+        $hour = str_pad((string) ((int) ($parts[0] ?? 0)), 2, '0', STR_PAD_LEFT);
+        $minute = str_pad((string) ((int) ($parts[1] ?? 0)), 2, '0', STR_PAD_LEFT);
+
+        return $hour . ':' . $minute . ':00';
+    }
+
+    private function buildLegacySummaryTraceId(int $userId): string
+    {
+        return (string) $userId . date('U');
+    }
+
+    private function hasSummaryHourRange(): bool
+    {
+        $payload = $this->request->all();
+
+        return isset($payload['_horaInicio'], $payload['_horaFin'])
+            && trim((string) $payload['_horaInicio']) !== ''
+            && trim((string) $payload['_horaFin']) !== '';
     }
 }

@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../vendor/autoload.php';
 
 use Dotenv\Dotenv;
 use App\Core\Database\Connection;
+use App\Modules\DatosIniciales\Services\DatosInicialesService;
 
 // Cargar archivo .env
 $dotenv = Dotenv::createImmutable(__DIR__ . '/../..');
@@ -28,6 +29,22 @@ try {
     $result = $stmt->fetch();
     echo "✓ Tabla 'usuarios' accesible\n";
     echo "  Total de usuarios: " . $result['total'] . "\n";
+
+    (new DatosInicialesService())->getPrincipalBranchData();
+    echo "✓ Sucursal principal disponible en 'vw_sucursales'\n";
+
+    $temporaryViews = $pdo->query(
+        "SELECT TABLE_NAME FROM information_schema.VIEWS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND VIEW_DEFINITION REGEXP '^select[[:space:]]+1[[:space:]]+as[[:space:]]'
+           AND VIEW_DEFINITION NOT REGEXP '[[:space:]]from[[:space:]]'
+         ORDER BY TABLE_NAME"
+    )->fetchAll(PDO::FETCH_COLUMN);
+
+    if ($temporaryViews !== []) {
+        throw new RuntimeException('Vistas temporales de restauración: ' . implode(', ', $temporaryViews));
+    }
+    echo "✓ No hay vistas temporales de restauración\n";
     
     // Verificar vistas
     $views = ['vw_session', 'vw_usuario', 'vw_perfil_recurso', 'vw_usuario_response_ok'];
@@ -59,7 +76,7 @@ try {
     echo "\n=== RESULTADO: BD LISTA PARA TESTS ===\n";
     
 } catch (Exception $e) {
-    echo "✗ Error de conexión:\n";
+    echo "✗ Error en la validación de la BD:\n";
     echo "  " . $e->getMessage() . "\n";
     echo "\n⚠️  VERIFIQUE:\n";
     echo "  - Host: {$host}\n";

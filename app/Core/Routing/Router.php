@@ -9,14 +9,17 @@ use App\Modules\Admin\AdminController;
 use App\Modules\Admin\Services\AdminService;
 use App\Modules\Auth\AuthContext;
 use App\Modules\Carwash\CarwashController;
+use App\Modules\Carwash\Repositories\CarwashRepository;
 use App\Modules\Carwash\Services\CarwashService;
 use App\Modules\Documentos\DocumentosController;
 use App\Modules\Documentos\Services\DocumentosService;
 use App\Modules\DatosIniciales\DatosInicialesController;
 use App\Modules\DatosIniciales\Services\DatosInicialesService;
 use App\Modules\Inventario\InventarioController;
+use App\Modules\Inventario\Repositories\InventarioRepository;
 use App\Modules\Inventario\Services\InventarioService;
 use App\Modules\Personas\PersonasController;
+use App\Modules\Personas\Repositories\PersonasRepository;
 use App\Modules\Personas\Services\PersonasService;
 use App\Modules\Ventas\VentasController;
 use App\Modules\Ventas\Services\VentasService;
@@ -170,14 +173,14 @@ final class Router
     private function createCarwashController(Request $request): CarwashController
     {
         $authContext = new AuthContext();
-        $service = new CarwashService($request, $authContext);
+        $service = new CarwashService($request, $authContext, new CarwashRepository());
         return new CarwashController($request, $service);
     }
 
     private function createInventarioController(Request $request): InventarioController
     {
         $authContext = new AuthContext();
-        $service = new InventarioService($request, $authContext);
+        $service = new InventarioService($request, $authContext, new InventarioRepository());
         return new InventarioController($request, $service);
     }
 
@@ -215,7 +218,7 @@ final class Router
     private function createPersonasController(Request $request): PersonasController
     {
         $authContext = new AuthContext();
-        $service = new PersonasService($request, $authContext);
+        $service = new PersonasService($request, $authContext, new PersonasRepository());
 
         return new PersonasController($request, $service);
     }

@@ -26,11 +26,18 @@ class VehiculosController
 
             Response::ok($this->service->createDocumentForVehicleService($payload), 200);
         } catch (\Throwable $e) {
-            Response::fail(
-                'CREAR_DOCUMENTO_POR_SERVICIO_VEHICULO_ERROR',
-                $e->getMessage(),
-                500
-            );
+            (new Response())
+                ->status(200)
+                ->json([
+                    'ok' => false,
+                    'data' => null,
+                    'error' => [
+                        'code' => 'CREAR_DOCUMENTO_POR_SERVICIO_VEHICULO_ERROR',
+                        'message' => $e->getMessage(),
+                        'meta' => null,
+                    ],
+                ])
+                ->send();
         }
     }
 }
