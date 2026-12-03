@@ -5,7 +5,7 @@
  * Tests que validan:
  * 1. Mapeo de acciones legacy de Carwash
  * 2. Carga correcta en Routes.php
- * 3. Request acepta parámetros legacy
+     * 3. Request acepta parámetros legacy
  * 4. Acción se detecta correctamente
  */
 
@@ -125,21 +125,21 @@ class CarwashParametersTest
                 '_password' => 'admin123',
                 '_llaveSession' => 'token123',
                 'caja_motivo' => 'Apertura de jornada',
-                'caja_monto_inicial' => 500000
+                '_valorIngresar' => 500000
             ];
 
             $request = new \App\Core\Http\Request('POST', [], $body, [], []);
 
             // Verificar que el request puede extraer los parámetros
             $motivo = $request->input('caja_motivo', '');
-            $monto = $request->input('caja_monto_inicial', 0);
+            $monto = $request->input('valorIngresar', 0);
 
             if ($motivo !== 'Apertura de jornada') {
                 throw new \Exception("Failed to extract caja_motivo: got '$motivo'");
             }
 
             if ($monto !== 500000) {
-                throw new \Exception("Failed to extract caja_monto_inicial: got '$monto'");
+                throw new \Exception("Failed to extract _valorIngresar: got '$monto'");
             }
 
             echo "✓ PASSED\n";

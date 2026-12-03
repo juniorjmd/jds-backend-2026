@@ -28,9 +28,9 @@ class VentasController
                 installmentDays: (int) $this->request->input('numDiasCuotas', 30)
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('ASSIGN_PURCHASE_CREDIT_PAYMENTS_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
         }
     }
 
@@ -48,9 +48,9 @@ class VentasController
                 date: (string) $this->request->input('fecha', '')
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('UPDATE_PURCHASE_CREDIT_PAYMENTS_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
         }
     }
 
@@ -65,9 +65,9 @@ class VentasController
                 remision: (bool) $this->request->input('remision', false)
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('ASSIGN_SALES_CREDIT_PAYMENTS_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
         }
     }
 
@@ -79,9 +79,40 @@ class VentasController
                 payments: $this->normalizePayments($this->request->input('pagos', []))
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('ASSIGN_CREDIT_INSTALLMENT_PAYMENT_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
+        }
+    }
+
+    public function assignDocumentPayments(): void
+    {
+        try {
+            $result = $this->service->assignDocumentPayments(
+                documentOrder: (int) $this->request->input('ordenDocumento', 0),
+                payments: $this->normalizePayments($this->request->input('pagos', []))
+            );
+
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
+        }
+    }
+
+    public function insertSaleProduct(): void
+    {
+        try {
+            $result = $this->service->insertProductSale(
+                productId: (string) $this->request->input('producto_enviado', ''),
+                quantity: (int) $this->request->input('cantidadVenta', 0),
+                documentOrder: (int) $this->request->input('documento', 0),
+                price: (array) $this->request->input('precioVenta', []),
+                validateExistence: (bool) $this->request->input('validarExistencia', true)
+            );
+
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
         }
     }
 
@@ -93,5 +124,26 @@ class VentasController
         }
 
         return is_array($payments) ? $payments : [];
+    }
+
+    private function sendLegacyPayload(array $payload): void
+    {
+        (new Response())
+            ->status(200)
+            ->json($payload)
+            ->send();
+    }
+
+    private function sendLegacyError(\Throwable $e): void
+    {
+        (new Response())
+            ->status(200)
+            ->json([
+                'error' => $e->getMessage(),
+                'msg' => $e->getMessage(),
+                'numdata' => 0,
+                'data' => [],
+            ])
+            ->send();
     }
 }

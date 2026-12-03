@@ -26,7 +26,22 @@ class PersonasParametersTest
         try {
             $actions = require __DIR__ . '/../../config/personas-actions.php';
 
-            foreach (['BUSCAR_ODOO_TITULO_PERSONA', 'GET_MAESTROS_CLIENTES'] as $action) {
+            foreach ([
+                'BUSCAR_ODOO_TITULO_PERSONA',
+                'GET_MAESTROS_CLIENTES',
+                'BUSCAR_ODOO_TIPO_ID',
+                'BUSCAR_ODOO_PAIS',
+                'BUSCAR_ODOO_DEP',
+                'BUSCAR_ODOO_CIUDAD',
+                'BUSCAR_ODOO_TIPO_COMPANIA',
+                'BUSCAR_ODOO_CATEGORIAS',
+                'BUSCAR_ODOO_CATEGORIAS_PRD',
+                'BUSCAR_ODOO_CLIENTES',
+                'CREAR_CLIENTE_NUEVO_ODOO',
+                'ACTUALIZAR_CLIENTE_ODOO',
+                'CREAR_CLIENTE_ODOO_A_CONTROL',
+                'CREAR_CLIENTE_NUEVO_ODOO_PLUS_DOC',
+            ] as $action) {
                 if (!array_key_exists($action, $actions)) {
                     throw new \Exception("Missing action: $action");
                 }
@@ -47,7 +62,22 @@ class PersonasParametersTest
         try {
             $map = \App\Bootstrap\Routes::map();
 
-            foreach (['BUSCAR_ODOO_TITULO_PERSONA', 'GET_MAESTROS_CLIENTES'] as $action) {
+            foreach ([
+                'BUSCAR_ODOO_TITULO_PERSONA',
+                'GET_MAESTROS_CLIENTES',
+                'BUSCAR_ODOO_TIPO_ID',
+                'BUSCAR_ODOO_PAIS',
+                'BUSCAR_ODOO_DEP',
+                'BUSCAR_ODOO_CIUDAD',
+                'BUSCAR_ODOO_TIPO_COMPANIA',
+                'BUSCAR_ODOO_CATEGORIAS',
+                'BUSCAR_ODOO_CATEGORIAS_PRD',
+                'BUSCAR_ODOO_CLIENTES',
+                'CREAR_CLIENTE_NUEVO_ODOO',
+                'ACTUALIZAR_CLIENTE_ODOO',
+                'CREAR_CLIENTE_ODOO_A_CONTROL',
+                'CREAR_CLIENTE_NUEVO_ODOO_PLUS_DOC',
+            ] as $action) {
                 if (!array_key_exists($action, $map)) {
                     throw new \Exception("Action $action not found in Routes::map()");
                 }
@@ -68,7 +98,16 @@ class PersonasParametersTest
         try {
             $controller = \App\Modules\Personas\PersonasController::class;
 
-            foreach (['searchOdooPersonTitle', 'getClientMasters'] as $method) {
+            foreach ([
+                'searchOdooPersonTitle',
+                'getClientMasters',
+                'searchLegacyCatalog',
+                'searchLegacyClients',
+                'createLegacyClient',
+                'updateLegacyClient',
+                'syncLegacyClientToControl',
+                'createLegacyClientAndAssignDocument',
+            ] as $method) {
                 if (!method_exists($controller, $method)) {
                     throw new \Exception("Method $method not found");
                 }

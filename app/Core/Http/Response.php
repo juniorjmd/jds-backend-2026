@@ -18,18 +18,36 @@ class Response
         ], $status);
     }
 
-    public static function fail(string $code, string $message, int $status = 400, ?array $meta = null): void
+    public static function fail(string $code, string $message, int $status = 400, ?array $meta = null, ?\Throwable $throwable = null): void
     {
- 
+        $error = [
+            'code' => $code,
+            'message' => $message,
+            'meta' => $meta,
+        ];
+
+        if ($throwable !== null) {
+            $origin = self::resolveThrowableOrigin($throwable);
+            $error['file'] = $origin->getFile();
+            $error['line'] = $origin->getLine();
+        }
+
         self::sendJsonResponse([ 
             'ok' => false,
             'data' => null,
-            'error' => [
-                'code' => $code,
-                'message' => $message,
-                'meta' => $meta,
-            ],
+            'error' => $error,
         ], $status);
+    }
+
+    private static function resolveThrowableOrigin(\Throwable $throwable): \Throwable
+    {
+        $origin = $throwable;
+
+        while ($origin->getPrevious() !== null) {
+            $origin = $origin->getPrevious();
+        }
+
+        return $origin;
     }
 
     public static function noContent(): void
@@ -53,7 +71,7 @@ class Response
         // Mínimo (luego lo hacemos configurable por config/cors.php)
         header('Access-Control-Allow-Origin: *');
         header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
-        header('Access-Control-Allow-Headers: Content-Type, Authorization');
+        header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Session-Token');
     }
 
     // Instance methods for chaining

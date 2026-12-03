@@ -12,6 +12,7 @@ class DocumentosParametersTest
 
         $this->testDocumentosActionsMapping();
         $this->testRoutesLoadsDocumentosActions();
+        $this->testRoutesKeepDocumentosOwnershipForCreditAbono();
         $this->testDocumentosControllerExists();
         $this->testLegacyParametersFallback();
         $this->testActionDetected();
@@ -27,6 +28,35 @@ class DocumentosParametersTest
         try {
             $actions = require __DIR__ . '/../../config/documentos-actions.php';
             foreach ([
+                'GET_DOCUMENTOS_USUARIO_ACTUAL',
+                'GET_DOCUMENTOS_USUARIO_ACTUAL_CAJA_ACTIVA',
+                'CREAR_DOCUMENTO_POR_USUARIO',
+                'CREAR_DOCUMENTO_COMPRA_POR_USUARIO',
+                'CAMBIAR_DOCUMENTO_ACTIVO_POR_USUARIO',
+                'CAMBIAR_DOCUMENTO_COMPRA_ACTIVO_POR_USUARIO',
+                'CREAR_DOCUMENTO_GASTO_POR_USUARIO',
+                'ASIGNAR_ABONO_DOCUMENTOS_CREDITO',
+                'ASIGNAR_ABONO_DOCUMENTOS_CREDITO_POR_PAGAR',
+                'GENERAR_DOCUMENTOS_DEVOLUCION',
+                'GENERAR_DOCUMENTOS_NOTA_DEBITO',
+                'CERRAR_DOCUMENTO_FACTURA',
+                'CERRAR_DOCUMENTO_REMISION',
+                'CAMBIAR_DOCUMENTO_A_ENVIO',
+                'CANCELAR_DOCUMENTO_POR_USUARIO',
+                'CREAR_DOCUMENTO_COTIZACION_POR_USUARIO',
+                'CAMBIAR_DOCUMENTO_POR_CAJA',
+                'GET_RESUMEN_VENTA_PRODUCTOS',
+                'GET_RESUMEN_VENTA_CATEGORIAS',
+                'GET_RESUMEN_VENTA_VENDEDOR',
+                'GET_RESUMEN_VENTA_CAJERO',
+                'GET_RESUMEN_VENTA_CLIENTE',
+                'GET_RESUMEN_MOVIMIENTOS_CUENTAS',
+                'GET_RESUMEN_CUENTAS_POR_COBRAR',
+                'GET_RESUMEN_CUENTAS_POR_PAGAR',
+                'GET_RESUMEN_CUENTAS_POR_PAGAR_POR_PROVEEDOR',
+                'GET_RESUMEN_CUENTAS_POR_COBRAR_POR_CLIENTE',
+                'GET_RESUMEN_VENTAS',
+                'GET_RESUMEN_DEVOLUCIONES',
                 'LISTAR_DOCUMENTOS',
                 'SUBIR_DOCUMENTO',
                 'DESCARGAR_DOCUMENTO',
@@ -51,8 +81,14 @@ class DocumentosParametersTest
 
         try {
             $map = \App\Bootstrap\Routes::map();
-            if (!array_key_exists('LISTAR_DOCUMENTOS', $map)) {
-                throw new \Exception('Action LISTAR_DOCUMENTOS not found in Routes::map()');
+            foreach ([
+                'GET_DOCUMENTOS_USUARIO_ACTUAL_CAJA_ACTIVA',
+                'CERRAR_DOCUMENTO_FACTURA',
+                'CREAR_DOCUMENTO_GASTO_POR_USUARIO',
+            ] as $action) {
+                if (!array_key_exists($action, $map)) {
+                    throw new \Exception("Action {$action} not found in Routes::map()");
+                }
             }
 
             echo "✓ PASSED\n";
@@ -65,11 +101,30 @@ class DocumentosParametersTest
 
     private function testDocumentosControllerExists(): void
     {
-        echo "TEST 3: DocumentosController has required methods... ";
+        echo "TEST 4: DocumentosController has required methods... ";
 
         try {
             $controller = \App\Modules\Documentos\DocumentosController::class;
-            foreach (['listDocuments', 'uploadDocument', 'downloadDocument', 'deleteDocument'] as $method) {
+            foreach ([
+                'getCurrentUserDocuments',
+                'getCurrentUserDocumentsByActiveBox',
+                'createCurrentUserDocument',
+                'createCurrentUserPurchaseDocument',
+                'changeCurrentUserDocument',
+                'changeCurrentUserPurchaseDocument',
+                'createExpenseDocument',
+                'createCreditAbonoDocument',
+                'createPayableCreditAbonoDocument',
+                'createDevolucionDocument',
+                'createNotaDebitoDocument',
+                'closeInvoiceDocument',
+                'closeRemisionDocument',
+                'sendDocumentToDelivery',
+                'cancelDocument',
+                'convertDocumentToQuotation',
+                'changeDocumentBox',
+                'getLegacySummary',
+            ] as $method) {
                 if (!method_exists($controller, $method)) {
                     throw new \Exception("Method $method not found");
                 }
@@ -85,7 +140,7 @@ class DocumentosParametersTest
 
     private function testLegacyParametersFallback(): void
     {
-        echo "TEST 4: Documentos accepts legacy parameters... ";
+        echo "TEST 5: Documentos accepts legacy parameters... ";
 
         try {
             $request = new \App\Core\Http\Request('POST', [], [
@@ -114,11 +169,11 @@ class DocumentosParametersTest
 
     private function testActionDetected(): void
     {
-        echo "TEST 5: Action is detected correctly... ";
+        echo "TEST 6: Action is detected correctly... ";
 
         try {
-            $request = new \App\Core\Http\Request('POST', [], ['action' => 'LISTAR_DOCUMENTOS'], [], []);
-            if ($request->action() !== 'LISTAR_DOCUMENTOS') {
+            $request = new \App\Core\Http\Request('POST', [], ['action' => 'CERRAR_DOCUMENTO_FACTURA'], [], []);
+            if ($request->action() !== 'CERRAR_DOCUMENTO_FACTURA') {
                 throw new \Exception('action mismatch');
             }
 
@@ -137,6 +192,26 @@ class DocumentosParametersTest
         echo "PASSED: {$this->passCount}/{$total}\n";
         echo "FAILED: {$this->failCount}/{$total}\n";
         echo "===========================\n\n";
+    }
+
+    private function testRoutesKeepDocumentosOwnershipForCreditAbono(): void
+    {
+        echo "TEST 3: Routes keeps credit abono on DocumentosController... ";
+
+        try {
+            $map = \App\Bootstrap\Routes::map();
+            $handler = $map['ASIGNAR_ABONO_DOCUMENTOS_CREDITO'] ?? null;
+
+            if (!is_array($handler) || ($handler[0] ?? null) !== \App\Modules\Documentos\DocumentosController::class) {
+                throw new \Exception('ASIGNAR_ABONO_DOCUMENTOS_CREDITO is not owned by DocumentosController');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
     }
 }
 

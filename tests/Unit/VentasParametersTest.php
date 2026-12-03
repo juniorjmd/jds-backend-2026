@@ -32,10 +32,11 @@ class VentasParametersTest
         try {
             $actions = require __DIR__ . '/../../config/ventas-actions.php';
             $expectedActions = [
+                'ASIGNAR_PAGOS_DOCUMENTOS',
                 'ASIGNAR_PAGOS_DOCUMENTOS_COMPRA_CREDITO',
                 'ASIGNAR_PAGOS_DOCUMENTOS_COMPRA_CREDITO_EDICION',
                 'ASIGNAR_PAGOS_DOCUMENTOS_CREDITO',
-                'ASIGNAR_ABONO_DOCUMENTOS_CREDITO',
+                'insertar_producto_venta',
             ];
 
             foreach ($expectedActions as $action) {
@@ -59,10 +60,11 @@ class VentasParametersTest
         try {
             $map = \App\Bootstrap\Routes::map();
             $expectedActions = [
+                'ASIGNAR_PAGOS_DOCUMENTOS',
                 'ASIGNAR_PAGOS_DOCUMENTOS_COMPRA_CREDITO',
                 'ASIGNAR_PAGOS_DOCUMENTOS_COMPRA_CREDITO_EDICION',
                 'ASIGNAR_PAGOS_DOCUMENTOS_CREDITO',
-                'ASIGNAR_ABONO_DOCUMENTOS_CREDITO',
+                'insertar_producto_venta',
             ];
 
             foreach ($expectedActions as $action) {
@@ -86,10 +88,12 @@ class VentasParametersTest
         try {
             $controller = \App\Modules\Ventas\VentasController::class;
             $methods = [
+                'assignDocumentPayments',
                 'assignPurchaseCreditPayments',
                 'updatePurchaseCreditPayments',
                 'assignSalesCreditPayments',
                 'assignCreditInstallmentPayment',
+                'insertSaleProduct',
             ];
 
             foreach ($methods as $method) {

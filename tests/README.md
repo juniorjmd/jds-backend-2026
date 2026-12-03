@@ -1,5 +1,7 @@
 # Tests Structure
 
+Para probar la API por HTTP en Wamp, usa la [suite de Postman](postman/README.md).
+
 Estructura de pruebas organizadas por tipo:
 
 ```
