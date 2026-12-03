@@ -250,6 +250,51 @@ final class AuthService
         ];
     }
 
+    public function logout(Request $request): array
+    {
+        $token = trim((string) $request->input('llaveSession', $request->input('_llaveSession', $request->input('key_registro', ''))));
+
+        if ($token === '') {
+            return [
+                'success' => false,
+                'code' => 'VALIDATION_ERROR',
+                'message' => 'Debe enviar una llave de session',
+                'status' => 422,
+            ];
+        }
+
+        $session = $this->repository->findSessionByToken($token);
+        if ($session === null) {
+            return [
+                'success' => false,
+                'code' => 'TOKEN_NOT_FOUND',
+                'message' => 'La llave de session no es valida',
+                'status' => 404,
+            ];
+        }
+
+        $updated = $this->repository->invalidateSessionByToken($token);
+        if ($updated === false) {
+            return [
+                'success' => false,
+                'code' => 'LOGOUT_FAILED',
+                'message' => 'No fue posible cerrar la sesión',
+                'status' => 500,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'code' => 'LOGOUT_OK',
+            'message' => 'Sesión cerrada correctamente',
+            'status' => 200,
+            'data' => [
+                'key_registro' => $token,
+                'session_status' => 'I',
+            ],
+        ];
+    }
+
     private function buildSuccessLoginResponse(array $row): array
     {
         $this->repository->actualizarCuotasVencidas();
@@ -327,7 +372,7 @@ final class AuthService
         $loginUrl = $frontUrl !== '' ? $frontUrl . '/login' : '/login';
         $name = (string) ($user['nombreCompleto'] ?? '');
         $login = (string) ($user['Login'] ?? '');
-        $subject = 'Bienvenido a JDS - sofdla.com.co';
+        $subject = 'Bienvenido a JDS - sofdla.net';
         $message = '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Reset password</title></head><body>'
             . '<p>Hola ' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . ',</p>'
             . '<p>Tu cuenta fue actualizada exitosamente.</p>'
@@ -337,7 +382,7 @@ final class AuthService
             . '<p><a href="' . htmlspecialchars($loginUrl, ENT_QUOTES, 'UTF-8') . '">Iniciar sesión</a></p>'
             . '</body></html>';
 
-        $mailFrom = (string) ($_ENV['MAIL_FROM'] ?? 'j.dominguez@sofdla.com.co');
+        $mailFrom = (string) ($_ENV['MAIL_FROM'] ?? 'j.dominguez@sofdla.net');
         $headers = "From: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "Reply-To: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "CC: " . strip_tags($mailFrom) . "\r\n";

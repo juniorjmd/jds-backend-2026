@@ -9,14 +9,17 @@ use App\Modules\Admin\AdminController;
 use App\Modules\Admin\Services\AdminService;
 use App\Modules\Auth\AuthContext;
 use App\Modules\Carwash\CarwashController;
+use App\Modules\Carwash\Repositories\CarwashRepository;
 use App\Modules\Carwash\Services\CarwashService;
 use App\Modules\Documentos\DocumentosController;
 use App\Modules\Documentos\Services\DocumentosService;
 use App\Modules\DatosIniciales\DatosInicialesController;
 use App\Modules\DatosIniciales\Services\DatosInicialesService;
 use App\Modules\Inventario\InventarioController;
+use App\Modules\Inventario\Repositories\InventarioRepository;
 use App\Modules\Inventario\Services\InventarioService;
 use App\Modules\Personas\PersonasController;
+use App\Modules\Personas\Repositories\PersonasRepository;
 use App\Modules\Personas\Services\PersonasService;
 use App\Modules\Ventas\VentasController;
 use App\Modules\Ventas\Services\VentasService;
@@ -65,7 +68,7 @@ final class Router
 
         if ($module && $method) {
 
-            $controllerClass = "App\\Modules\\" . ucfirst($module) . "\\" . ucfirst($module) . "Controller";
+            $controllerClass = $this->resolveControllerClass($module);
 
             if (!class_exists($controllerClass)) {
                 Response::fail(
@@ -96,7 +99,7 @@ final class Router
 
         if ($module && !$method) {
 
-            $controllerClass = "App\\Modules\\" . ucfirst($module) . "\\" . ucfirst($module) . "Controller";
+            $controllerClass = $this->resolveControllerClass($module);
 
             if (class_exists($controllerClass)) {
 
@@ -152,7 +155,7 @@ final class Router
             DocumentosController::class => $this->createDocumentosController($request),
             VentasController::class => $this->createVentasController($request),
             PersonasController::class => $this->createPersonasController($request),
-            DatosInicialesController::class => $this->createDatosInicialesController(),
+            DatosInicialesController::class => $this->createDatosInicialesController($request),
             VehiculosController::class => $this->createVehiculosController($request),
             default => throw new \Exception("No factory for {$class}"),
         };
@@ -170,14 +173,14 @@ final class Router
     private function createCarwashController(Request $request): CarwashController
     {
         $authContext = new AuthContext();
-        $service = new CarwashService($request, $authContext);
+        $service = new CarwashService($request, $authContext, new CarwashRepository());
         return new CarwashController($request, $service);
     }
 
     private function createInventarioController(Request $request): InventarioController
     {
         $authContext = new AuthContext();
-        $service = new InventarioService($request, $authContext);
+        $service = new InventarioService($request, $authContext, new InventarioRepository());
         return new InventarioController($request, $service);
     }
 
@@ -190,7 +193,7 @@ final class Router
             DocumentosController::class => $this->createDocumentosController($request),
             VentasController::class => $this->createVentasController($request),
             PersonasController::class => $this->createPersonasController($request),
-            DatosInicialesController::class => $this->createDatosInicialesController(),
+            DatosInicialesController::class => $this->createDatosInicialesController($request),
             VehiculosController::class => $this->createVehiculosController($request),
             default => new $controllerClass(),
         };
@@ -215,16 +218,16 @@ final class Router
     private function createPersonasController(Request $request): PersonasController
     {
         $authContext = new AuthContext();
-        $service = new PersonasService($request, $authContext);
+        $service = new PersonasService($request, $authContext, new PersonasRepository());
 
         return new PersonasController($request, $service);
     }
 
-    private function createDatosInicialesController(): DatosInicialesController
+    private function createDatosInicialesController(Request $request): DatosInicialesController
     {
         $service = new DatosInicialesService();
 
-        return new DatosInicialesController($service);
+        return new DatosInicialesController($request, $service);
     }
 
     private function createVehiculosController(Request $request): VehiculosController
@@ -233,5 +236,20 @@ final class Router
         $service = new VehiculosService($request, $authContext);
 
         return new VehiculosController($request, $service);
+    }
+
+    private function resolveControllerClass(string $module): string
+    {
+        return match (strtolower($module)) {
+            'admin' => AdminController::class,
+            'carwash' => CarwashController::class,
+            'inventario' => InventarioController::class,
+            'documentos' => DocumentosController::class,
+            'ventas' => VentasController::class,
+            'personas' => PersonasController::class,
+            'datosiniciales', 'datos-iniciales' => DatosInicialesController::class,
+            'vehiculos' => VehiculosController::class,
+            default => "App\\Modules\\" . ucfirst($module) . "\\" . ucfirst($module) . "Controller",
+        };
     }
 }

@@ -24,6 +24,7 @@ class InventarioParametersTest
         $this->testInventarioActionsMapping();
         $this->testRoutesLoadsInventarioActions();
         $this->testInventarioControllerExists();
+        $this->testAllVisibleLegacyActionsAreMapped();
         $this->testStockMoveAcceptsLegacyParameters();
         $this->testActionDetected();
 
@@ -42,8 +43,24 @@ class InventarioParametersTest
             $expectedActions = [
                 'STOCK_MOVE',
                 'STOCK_MOVE_DEVOLUCION',
+                'TRASLADO_ENTRE_BODEGAS',
+                'GET_CATEGORIAS',
                 'BORRAR_DATOS_INGRESO_AUX_INVENTARIO',
                 'INGRESO_DATOS_DATOS_AUX_INVENTARIO',
+                'GET_BODEGAS',
+                'SET_ACTIVIDAD_DESCUENTO',
+                'INSERTAR_NUEVO_PRODUCTO',
+                'ACTULIZAR_PRODUCTO',
+                'BUSCAR_TODOS_LOS_PRODUCTOS',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_OLD',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_CATEGORIA',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_MARCA',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_NOMBRE',
+                'BUSCAR_PRODUCTO',
+                'BUSCAR_EXISTENCIA_PRODUCTO',
+                'BUSCAR_PRODUCTO_COD_BARRAS',
+                'BUSCAR_PRODUCTO_ODOO',
+                'devolver_producto_venta',
             ];
 
             foreach ($expectedActions as $action) {
@@ -70,8 +87,24 @@ class InventarioParametersTest
             $expectedActions = [
                 'STOCK_MOVE',
                 'STOCK_MOVE_DEVOLUCION',
+                'TRASLADO_ENTRE_BODEGAS',
+                'GET_CATEGORIAS',
                 'BORRAR_DATOS_INGRESO_AUX_INVENTARIO',
                 'INGRESO_DATOS_DATOS_AUX_INVENTARIO',
+                'GET_BODEGAS',
+                'SET_ACTIVIDAD_DESCUENTO',
+                'INSERTAR_NUEVO_PRODUCTO',
+                'ACTULIZAR_PRODUCTO',
+                'BUSCAR_TODOS_LOS_PRODUCTOS',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_OLD',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_CATEGORIA',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_MARCA',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_NOMBRE',
+                'BUSCAR_PRODUCTO',
+                'BUSCAR_EXISTENCIA_PRODUCTO',
+                'BUSCAR_PRODUCTO_COD_BARRAS',
+                'BUSCAR_PRODUCTO_ODOO',
+                'devolver_producto_venta',
             ];
 
             foreach ($expectedActions as $action) {
@@ -98,8 +131,24 @@ class InventarioParametersTest
             $methods = [
                 'recordStockMove',
                 'recordStockMoveDevolución',
+                'transferBetweenWarehouses',
+                'getCategories',
                 'cancelPrechart',
-                'savePrechart'
+                'savePrechart',
+                'getWarehouses',
+                'createDiscountActivity',
+                'createProduct',
+                'updateProduct',
+                'getAllProducts',
+                'getAllProductsOld',
+                'getProductsByCategory',
+                'getProductsByBrand',
+                'getProductsByName',
+                'getProductById',
+                'getProductExistenceByDocument',
+                'getProductByIdOrBarcode',
+                'searchLegacyOdooProduct',
+                'returnProductSale',
             ];
 
             foreach ($methods as $method) {
@@ -116,41 +165,73 @@ class InventarioParametersTest
         }
     }
 
+    private function testAllVisibleLegacyActionsAreMapped(): void
+    {
+        echo "TEST 4: all visible legacy inventario actions are mapped... ";
+
+        try {
+            $actions = require __DIR__ . '/../../config/inventario-actions.php';
+            $legacyActions = [
+                'devolver_producto_venta',
+                'TRASLADO_ENTRE_BODEGAS',
+                'GET_CATEGORIAS',
+                'INGRESO_DATOS_DATOS_AUX_INVENTARIO',
+                'GET_BODEGAS',
+                'BORRAR_DATOS_INGRESO_AUX_INVENTARIO',
+                'BUSCAR_TODOS_LOS_PRODUCTOS',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_OLD',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_CATEGORIA',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_MARCA',
+                'BUSCAR_TODOS_LOS_PRODUCTOS_POR_NOMBRE',
+                'BUSCAR_PRODUCTO',
+                'BUSCAR_EXISTENCIA_PRODUCTO',
+                'BUSCAR_PRODUCTO_COD_BARRAS',
+                'BUSCAR_PRODUCTO_ODOO',
+                'INSERTAR_NUEVO_PRODUCTO',
+                'ACTULIZAR_PRODUCTO',
+                'SET_ACTIVIDAD_DESCUENTO',
+            ];
+
+            foreach ($legacyActions as $action) {
+                if (!array_key_exists($action, $actions)) {
+                    throw new \Exception("Missing visible legacy action: $action");
+                }
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
     private function testStockMoveAcceptsLegacyParameters(): void
     {
-        echo "TEST 4: recordStockMove accepts legacy parameters... ";
+        echo "TEST 5: inventario actions accept real legacy parameters... ";
 
         try {
             $body = [
-                'action' => 'STOCK_MOVE',
-                '_usuario' => 'admin',
-                'id_documento' => 12345,
-                'id_producto' => 567,
-                'cantidad' => 10,
-                'tipo_movimiento' => 'salida'
+                'action' => 'INGRESO_DATOS_DATOS_AUX_INVENTARIO',
+                '_ingreso' => [
+                    'idProducto' => 567,
+                    'cantidad' => 10,
+                    'bodega' => ['id' => 2, 'nombre' => 'Principal'],
+                ],
+                '_bodega_ingreso' => 2,
             ];
 
             $request = new \App\Core\Http\Request('POST', [], $body, [], []);
 
-            $documentId = $request->input('id_documento', 0);
-            $productId = $request->input('id_producto', 0);
-            $quantity = $request->input('cantidad', 0);
-            $type = $request->input('tipo_movimiento', 'salida');
+            $ingreso = $request->input('ingreso', []);
+            $warehouseId = $request->input('bodega_ingreso', 0);
 
-            if ($documentId !== 12345) {
-                throw new \Exception("Failed to extract id_documento");
+            if (!is_array($ingreso) || ($ingreso['idProducto'] ?? 0) !== 567) {
+                throw new \Exception("Failed to extract _ingreso");
             }
 
-            if ($productId !== 567) {
-                throw new \Exception("Failed to extract id_producto");
-            }
-
-            if ($quantity !== 10) {
-                throw new \Exception("Failed to extract cantidad");
-            }
-
-            if ($type !== 'salida') {
-                throw new \Exception("Failed to extract tipo_movimiento");
+            if ($warehouseId !== 2) {
+                throw new \Exception("Failed to extract _bodega_ingreso");
             }
 
             echo "✓ PASSED\n";
@@ -163,7 +244,7 @@ class InventarioParametersTest
 
     private function testActionDetected(): void
     {
-        echo "TEST 5: Action is detected correctly... ";
+        echo "TEST 6: Action is detected correctly... ";
 
         try {
             $body = ['action' => 'STOCK_MOVE'];
