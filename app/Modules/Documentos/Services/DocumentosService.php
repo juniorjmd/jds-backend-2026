@@ -244,16 +244,39 @@ class DocumentosService
         $repository->beginTransaction();
 
         try {
+            $returnItems = array_values(array_filter(
+                (array) $payload['listado'],
+                static fn (mixed $item): bool => is_array($item) && (float) ($item['cant_devuelta'] ?? 0) > 0
+            ));
+            if ($returnItems === []) {
+                throw new \RuntimeException('Debe enviar al menos una cantidad de devolución mayor que cero', 422);
+            }
+            $returnLines = $this->authorizeAndLockReturnLines(
+                $userId,
+                $repository,
+                array_map(static fn (array $item): int => (int) ($item['id'] ?? 0), $returnItems)
+            );
+            $requestedByLine = [];
+            foreach ($returnItems as $item) {
+                $lineId = (int) ($item['id'] ?? 0);
+                $line = $returnLines[$lineId];
+                if ((int) ($line['orden'] ?? 0) !== (int) $payload['idDocumentoFinal']) {
+                    throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
+                }
+                $requestedByLine[$lineId] = ($requestedByLine[$lineId] ?? 0.0) + (float) $item['cant_devuelta'];
+            }
+            foreach ($requestedByLine as $lineId => $quantity) {
+                $this->assertReturnQuantity($returnLines[$lineId], $quantity, (int) $lineId);
+            }
+
             $documentId = $this->extractProcedureDocumentId(
                 $repository->createDevolucionByUser($userId, (int) $payload['idDocumentoFinal']),
                 'crearNuevoDocumentoDevolucion'
             );
 
-            foreach ((array) $payload['listado'] as $item) {
+            foreach ($returnItems as $item) {
                 $quantity = (float) ($item['cant_devuelta'] ?? 0);
-                if ($quantity <= 0) {
-                    continue;
-                }
+                $line = $returnLines[(int) $item['id']];
 
                 $this->assertProcedureSuccess(
                     $repository->returnProductFromDevolucionLine((int) $item['id'], $quantity),
@@ -263,17 +286,17 @@ class DocumentosService
                 $repository->insertDocumentLine([
                     'orden' => $documentId,
                     'idDocumento' => $documentId,
-                    'idProducto' => $item['idProducto'],
-                    'nombreProducto' => $item['nombreProducto'],
-                    'presioVenta' => (float) $item['presioVenta'],
-                    'porcent_iva' => (float) ($item['porcent_iva'] ?? 0),
-                    'presioSinIVa' => (float) ($item['presioSinIVa'] ?? 0),
-                    'IVA' => (float) ($item['IVA'] ?? 0),
+                    'idProducto' => $line['idProducto'],
+                    'nombreProducto' => $line['nombreProducto'],
+                    'presioVenta' => (float) $line['presioVenta'],
+                    'porcent_iva' => (float) ($line['porcent_iva'] ?? 0),
+                    'presioSinIVa' => (float) ($line['presioSinIVa'] ?? 0),
+                    'IVA' => (float) ($line['IVA'] ?? 0),
                     'cantidadVendida' => $quantity,
-                    'valorTotal' => (float) $item['presioVenta'] * $quantity,
+                    'valorTotal' => (float) $line['presioVenta'] * $quantity,
                     'usuario' => $userId,
                     'cant_real_descontada' => $quantity,
-                    'id_existencia' => (int) ($item['id_existencia'] ?? 0),
+                    'id_existencia' => (int) $line['id_existencia'],
                     'estado_linea_venta' => 'D',
                 ]);
             }
@@ -299,22 +322,45 @@ class DocumentosService
         $repository->beginTransaction();
 
         try {
+            $sourceDocument = $repository->getDocumentViewByCode((string) $payload['idDocF']);
+            if ($sourceDocument === null) {
+                throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
+            }
+            $returnItems = array_values(array_filter(
+                (array) $payload['pdrReturn'],
+                static fn (mixed $item): bool => is_array($item) && (float) ($item['cnt'] ?? 0) > 0
+            ));
+            if ($returnItems === []) {
+                throw new \RuntimeException('Debe enviar al menos una cantidad de devolución mayor que cero', 422);
+            }
+            $returnLines = $this->authorizeAndLockReturnLines(
+                $userId,
+                $repository,
+                array_map(static fn (array $item): int => (int) ($item['id'] ?? 0), $returnItems)
+            );
+            $requestedByLine = [];
+            foreach ($returnItems as $item) {
+                $lineId = (int) ($item['id'] ?? 0);
+                $line = $returnLines[$lineId];
+                if ((int) ($line['orden'] ?? 0) !== (int) ($sourceDocument['orden'] ?? 0)) {
+                    throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
+                }
+                $requestedByLine[$lineId] = ($requestedByLine[$lineId] ?? 0.0) + (float) $item['cnt'];
+            }
+            foreach ($requestedByLine as $lineId => $quantity) {
+                $this->assertReturnQuantity($returnLines[$lineId], $quantity, (int) $lineId);
+            }
+
             $documentId = $this->extractProcedureDocumentId(
                 $repository->createNotaDebitoByUser($userId, (string) $payload['idDocF']),
                 'crearNuevoDocumentoNotaDebito'
             );
 
             $totalReturned = 0.0;
-            foreach ((array) $payload['pdrReturn'] as $item) {
+            foreach ($returnItems as $item) {
                 $quantity = (float) ($item['cnt'] ?? 0);
-                if ($quantity <= 0) {
-                    continue;
-                }
 
-                $line = $repository->getDocumentLine((int) $item['id']);
-                if ($line === null) {
-                    throw new \RuntimeException('Error al obtener la línea del documento enviada', 404);
-                }
+                $line = $returnLines[(int) $item['id']];
 
                 $this->assertProcedureSuccess(
                     $repository->returnProductFromNotaDebitoLine((int) $item['id'], $quantity),
@@ -445,8 +491,19 @@ class DocumentosService
         $repository->beginTransaction();
 
         try {
+            if (!$repository->userOwnsDocument($userId, $documentId)) {
+                throw new \RuntimeException('Documento no disponible', 404);
+            }
             $documentoFinal = $this->fetchDocumentObject($documentId);
-            //print_r($documentoFinal);
+            $activeLines = array_values(array_filter(
+                (array) ($documentoFinal['listado'] ?? []),
+                static fn (mixed $line): bool => is_array($line) && ($line['estado_linea_venta'] ?? '') === 'A'
+            ));
+            $this->authorizeAndLockReturnLines(
+                $userId,
+                $repository,
+                array_map(static fn (array $line): int => (int) ($line['id'] ?? 0), $activeLines)
+            );
             foreach ((array) ($documentoFinal['listado'] ?? []) as $line) {
                 if (($line['estado_linea_venta'] ?? '') !== 'A') {
                     continue;
@@ -483,7 +540,19 @@ class DocumentosService
         $repository->beginTransaction();
 
         try {
+            if (!$repository->userOwnsDocument($userId, $documentId)) {
+                throw new \RuntimeException('Documento no disponible', 404);
+            }
             $documentoFinal = $this->fetchDocumentObject($documentId);
+            $activeLines = array_values(array_filter(
+                (array) ($documentoFinal['listado'] ?? []),
+                static fn (mixed $line): bool => is_array($line) && ($line['estado_linea_venta'] ?? '') === 'A'
+            ));
+            $this->authorizeAndLockReturnLines(
+                $userId,
+                $repository,
+                array_map(static fn (array $line): int => (int) ($line['id'] ?? 0), $activeLines)
+            );
             foreach ((array) ($documentoFinal['listado'] ?? []) as $line) {
                 if (($line['estado_linea_venta'] ?? '') !== 'A') {
                     continue;
@@ -716,6 +785,145 @@ class DocumentosService
     {
         if ($documentId <= 0) {
             throw new \RuntimeException('Error en el código del documento enviado !!!', 422);
+        }
+    }
+
+    private function authorizeAndLockReturnLines(
+        int $userId,
+        DocumentosRepository $repository,
+        array $lineIds
+    ): array {
+        $candidateLines = [];
+        $warehouseIds = [];
+        $serviceProductsWithoutExistence = [];
+        foreach (array_unique($lineIds) as $lineId) {
+            $lineId = (int) $lineId;
+            if ($lineId <= 0) {
+                throw new \RuntimeException('Línea de documento inválida', 422);
+            }
+
+            $line = $repository->getDocumentLine($lineId);
+            if ($line === null) {
+                throw new \RuntimeException('Línea de documento no disponible', 404);
+            }
+            $productId = trim((string) ($line['idProducto'] ?? ''));
+            $existenceId = (int) ($line['id_existencia'] ?? 0);
+            if ($productId === '') {
+                throw new \RuntimeException('La línea no identifica un producto', 409);
+            }
+
+            if ($existenceId <= 0) {
+                if ($repository->getProductType($productId) !== 2) {
+                    throw new \RuntimeException('No se puede determinar la bodega de la devolución', 403);
+                }
+
+                $serviceProductsWithoutExistence[$productId] = true;
+                $line['_warehouseId'] = 0;
+                $candidateLines[$lineId] = $line;
+                continue;
+            }
+
+            $warehouseId = $existenceId > 0
+                ? $repository->getWarehouseIdForExistence($existenceId)
+                : null;
+            if ($warehouseId === null || $warehouseId <= 0) {
+                throw new \RuntimeException('No se puede determinar la bodega de la devolución', 403);
+            }
+
+            $hasWarehouseAccess = false;
+            foreach ($this->authContext->getUserSalesWarehouseScopes($userId) as $scope) {
+                if ((int) ($scope['idBodega'] ?? 0) === $warehouseId) {
+                    $hasWarehouseAccess = true;
+                    break;
+                }
+            }
+            if (!$hasWarehouseAccess) {
+                throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
+            }
+
+            $line['_warehouseId'] = $warehouseId;
+            $candidateLines[$lineId] = $line;
+            $warehouseIds[$warehouseId] = true;
+        }
+
+        $warehouseIds = array_keys($warehouseIds);
+        sort($warehouseIds, SORT_NUMERIC);
+        foreach ($warehouseIds as $warehouseId) {
+            if (!$repository->lockActiveWarehouse((int) $warehouseId)) {
+                throw new \RuntimeException('La bodega de la devolución no existe o no está activa', 403);
+            }
+        }
+
+        $productIds = [];
+        foreach ($candidateLines as $line) {
+            $productId = trim((string) ($line['idProducto'] ?? ''));
+            if ($productId !== '') {
+                $productIds[$productId] = true;
+            }
+        }
+        $productIds = array_keys($productIds);
+        sort($productIds, SORT_STRING);
+        foreach ($productIds as $productId) {
+            if (isset($serviceProductsWithoutExistence[$productId])) {
+                $productType = $repository->getProductTypeForUpdate($productId);
+                if ($productType === null) {
+                    throw new \RuntimeException('El producto de la devolución no existe', 409);
+                }
+                if ($productType !== 2) {
+                    throw new \RuntimeException('El producto de la devolución cambió durante la operación', 409);
+                }
+                continue;
+            }
+
+            if (!$repository->lockProductForUpdate($productId)) {
+                throw new \RuntimeException('El producto de la devolución no existe', 409);
+            }
+        }
+
+        uasort($candidateLines, static function (array $left, array $right): int {
+            return [(int) $left['_warehouseId'], (string) $left['idProducto'], (int) $left['id_existencia']]
+                <=> [(int) $right['_warehouseId'], (string) $right['idProducto'], (int) $right['id_existencia']];
+        });
+        $lockedExistences = [];
+        foreach ($candidateLines as $line) {
+            $existenceId = (int) ($line['id_existencia'] ?? 0);
+            if ($existenceId <= 0 || isset($lockedExistences[$existenceId])) {
+                continue;
+            }
+            if (!$repository->lockExistenceForUpdate(
+                $existenceId,
+                (string) $line['idProducto'],
+                (int) $line['_warehouseId']
+            )) {
+                throw new \RuntimeException('La existencia de la devolución cambió durante la operación', 409);
+            }
+            $lockedExistences[$existenceId] = true;
+        }
+
+        $lineIds = array_keys($candidateLines);
+        sort($lineIds, SORT_NUMERIC);
+        $lines = [];
+        foreach ($lineIds as $lineId) {
+            $line = $repository->getDocumentLineForUpdate((int) $lineId);
+            $candidate = $candidateLines[$lineId];
+            if (
+                $line === null
+                || (string) ($line['idProducto'] ?? '') !== (string) ($candidate['idProducto'] ?? '')
+                || (int) ($line['id_existencia'] ?? 0) !== (int) ($candidate['id_existencia'] ?? 0)
+            ) {
+                throw new \RuntimeException('La línea del documento cambió durante la operación', 409);
+            }
+            $line['_warehouseId'] = (int) $candidate['_warehouseId'];
+            $lines[(int) $lineId] = $line;
+        }
+
+        return $lines;
+    }
+
+    private function assertReturnQuantity(array $line, float $quantity, int $lineId): void
+    {
+        if ($quantity <= 0 || $quantity > (float) ($line['cant_real_descontada'] ?? 0)) {
+            throw new \RuntimeException("Cantidad de devolución inválida para la línea {$lineId}", 422);
         }
     }
 

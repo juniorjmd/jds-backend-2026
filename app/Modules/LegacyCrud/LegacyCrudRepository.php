@@ -14,8 +14,13 @@ final class LegacyCrudRepository extends BaseRepository
         array $columns = ['*'],
         array $where = [],
         array $orderBy = [],
-        ?int $limit = null
+        ?int $limit = null,
+        ?int $offset = null
     ): array {
+        if ($offset !== null && ($offset < 0 || $limit === null || $limit <= 0)) {
+            throw new RuntimeException('El desplazamiento requiere un limite positivo');
+        }
+
         $quotedColumns = $this->quoteColumns($columns);
         $sql = 'SELECT ' . implode(', ', $quotedColumns) . ' FROM ' . $this->quoteIdentifier($table);
         [$whereSql, $params] = $this->buildWhereClause($where);
@@ -30,6 +35,9 @@ final class LegacyCrudRepository extends BaseRepository
 
         if ($limit !== null && $limit > 0) {
             $sql .= ' LIMIT ' . $limit;
+            if ($offset !== null) {
+                $sql .= ' OFFSET ' . $offset;
+            }
         }
 
         return $this->fetchAll($sql, $params);
@@ -148,6 +156,52 @@ final class LegacyCrudRepository extends BaseRepository
         $stmt->closeCursor();
 
         return $rows;
+    }
+
+    public function executeInventoryCloseProcedure(string $procedure, array $params, int $warehouseId): array
+    {
+        $ownsTransaction = !$this->db->inTransaction();
+        if ($ownsTransaction) {
+            $this->beginTransaction();
+        }
+
+        try {
+            $warehouse = $this->fetchOne(
+                'SELECT id FROM inv_bodegas WHERE id = :bodega AND estado = 1 LIMIT 1 FOR UPDATE',
+                ['bodega' => $warehouseId]
+            );
+            if ($warehouse === null) {
+                throw new RuntimeException('La bodega no existe o no esta activa');
+            }
+
+            $rows = $this->executeProcedure($procedure, $params);
+            if ($ownsTransaction) {
+                $this->commit();
+            }
+
+            return $rows;
+        } catch (\Throwable $e) {
+            if ($ownsTransaction && $this->db->inTransaction()) {
+                $this->rollBack();
+            }
+
+            throw $e;
+        }
+    }
+
+    public function getPendingInventoryItems(int $userId, int $warehouseId): array
+    {
+        return $this->fetchAll(
+            'SELECT cod_producto, SUM(cantidad) AS cantidad
+             FROM inv_inventario_ingreso_auxiliar
+             WHERE cod_usuario = :usuario AND bodega = :bodega
+             GROUP BY cod_producto
+             ORDER BY cod_producto',
+            [
+                'usuario' => $userId,
+                'bodega' => $warehouseId,
+            ]
+        );
     }
 
     public function insertSelect(

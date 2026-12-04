@@ -168,7 +168,7 @@ class InventarioRepository extends BaseRepository
     public function getDocumentWarehouse(int $documentOrder): ?array
     {
         return $this->fetchOne(
-            'SELECT idBodegaStock FROM vw_documentos WHERE orden = :documento LIMIT 1',
+            'SELECT idBodegaStock, establecimiento FROM vw_documentos WHERE orden = :documento LIMIT 1',
             ['documento' => $documentOrder]
         );
     }
@@ -203,6 +203,20 @@ class InventarioRepository extends BaseRepository
         );
     }
 
+    public function getWarehouseIdForDocumentLine(int $lineId): ?int
+    {
+        $row = $this->fetchOne(
+            'SELECT e.id_bodega
+             FROM documentos_listado_productos l
+             INNER JOIN inv_mst_producto_existencias e ON e.id = l.id_existencia
+             WHERE l.id = :linea
+             LIMIT 1',
+            ['linea' => $lineId]
+        );
+
+        return $row === null ? null : (int) ($row['id_bodega'] ?? 0);
+    }
+
     public function getProductExistenceRow(string $productId, int $warehouseId): ?array
     {
         return $this->fetchOne(
@@ -233,18 +247,408 @@ class InventarioRepository extends BaseRepository
         );
     }
 
-    public function decreaseProductExistence(int $existenceId, float $quantity): bool
+    public function ensureProductExistence(string $productId, int $warehouseId): void
+    {
+        $this->execute(
+            'INSERT INTO inv_mst_producto_existencias (
+                id_producto, id_bodega, cant_inicial, cant_actual, ult_mov
+             ) VALUES (
+                :producto, :bodega, 0, 0, :movimiento
+             )
+             ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)',
+            [
+                'producto' => trim($productId),
+                'bodega' => $warehouseId,
+                'movimiento' => 'Existencia preparada para traslado',
+            ]
+        );
+    }
+
+    public function lockProductExistence(string $productId, int $warehouseId): ?array
+    {
+        return $this->fetchOne(
+            'SELECT id, id_producto, id_bodega, cant_actual
+             FROM inv_mst_producto_existencias
+             WHERE id_producto = :producto AND id_bodega = :bodega
+             LIMIT 1
+             FOR UPDATE',
+            [
+                'producto' => trim($productId),
+                'bodega' => $warehouseId,
+            ]
+        );
+    }
+
+    public function decreaseLockedExistence(string $productId, int $warehouseId, float $quantity): bool
     {
         return $this->execute(
             'UPDATE inv_mst_producto_existencias
-             SET cant_actual = (cant_actual - :cantidad),
-                 ventas = (ventas + :cantidad)
-             WHERE id = :existencia',
+             SET cant_actual = cant_actual - :cantidad,
+                 ult_mov = :movimiento
+             WHERE id_producto = :producto
+               AND id_bodega = :bodega
+               AND cant_actual >= :cantidadMinima',
             [
                 'cantidad' => $quantity,
-                'existencia' => $existenceId,
+                'cantidadMinima' => $quantity,
+                'producto' => trim($productId),
+                'bodega' => $warehouseId,
+                'movimiento' => 'Traslado a otra bodega',
             ]
         );
+    }
+
+    public function increaseLockedExistence(string $productId, int $warehouseId, float $quantity): bool
+    {
+        return $this->execute(
+            'UPDATE inv_mst_producto_existencias
+             SET cant_actual = cant_actual + :cantidad,
+                 ult_mov = :movimiento
+             WHERE id_producto = :producto AND id_bodega = :bodega',
+            [
+                'cantidad' => $quantity,
+                'producto' => trim($productId),
+                'bodega' => $warehouseId,
+                'movimiento' => 'Recepcion traslado entre bodegas',
+            ]
+        );
+    }
+
+    public function isActiveProduct(string $productId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_mst_producto WHERE id = :producto AND estado = 1 LIMIT 1',
+            ['producto' => trim($productId)]
+        ) !== null;
+    }
+
+    public function lockActiveProduct(string $productId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_mst_producto WHERE id = :producto AND estado = 1 LIMIT 1 FOR UPDATE',
+            ['producto' => trim($productId)]
+        ) !== null;
+    }
+
+    public function lockActiveWarehouse(int $warehouseId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_bodegas WHERE id = :bodega AND estado = 1 LIMIT 1 FOR UPDATE',
+            ['bodega' => $warehouseId]
+        ) !== null;
+    }
+
+    public function getTransferByRequestId(string $requestId): ?array
+    {
+        return $this->fetchOne(
+            'SELECT * FROM inv_traslado_bodegas WHERE request_id = :requestId LIMIT 1',
+            ['requestId' => $requestId]
+        );
+    }
+
+    public function insertTransfer(array $transfer): int
+    {
+        $this->execute(
+            'INSERT INTO inv_traslado_bodegas (
+                numero, id_bodega_origen, id_bodega_destino, descripcion, observaciones,
+                estado, request_id, usuario_creacion, fecha_creacion
+             ) VALUES (
+                :numero, :origen, :destino, :descripcion, :observaciones,
+                :estado, :requestId, :usuario, NOW()
+             )',
+            [
+                'numero' => $transfer['numero'],
+                'origen' => $transfer['origen'],
+                'destino' => $transfer['destino'],
+                'descripcion' => $transfer['descripcion'],
+                'observaciones' => $transfer['observaciones'],
+                'estado' => $transfer['estado'],
+                'requestId' => $transfer['requestId'],
+                'usuario' => $transfer['usuario'],
+            ]
+        );
+
+        return (int) $this->db->lastInsertId();
+    }
+
+    public function setTransferNumber(int $transferId, string $number): void
+    {
+        $this->execute(
+            'UPDATE inv_traslado_bodegas SET numero = :numero WHERE id = :id',
+            ['numero' => $number, 'id' => $transferId]
+        );
+    }
+
+    public function insertTransferDetails(int $transferId, array $items): void
+    {
+        foreach ($items as $item) {
+            $this->execute(
+                'INSERT INTO inv_traslado_bodegas_detalle (id_traslado, id_producto, cantidad)
+                 VALUES (:traslado, :producto, :cantidad)',
+                [
+                    'traslado' => $transferId,
+                    'producto' => $item['idProducto'],
+                    'cantidad' => $item['cantidad'],
+                ]
+            );
+        }
+    }
+
+    public function updateDraftTransfer(int $transferId, string $description, string $observations): void
+    {
+        $this->execute(
+            'UPDATE inv_traslado_bodegas
+             SET descripcion = :descripcion, observaciones = :observaciones
+             WHERE id = :id AND estado = :estado',
+            [
+                'descripcion' => $description,
+                'observaciones' => $observations,
+                'id' => $transferId,
+                'estado' => 'BORRADOR',
+            ]
+        );
+        $this->execute(
+            'DELETE FROM inv_traslado_bodegas_detalle WHERE id_traslado = :id',
+            ['id' => $transferId]
+        );
+    }
+
+    public function recordTransferState(
+        int $transferId,
+        ?string $previousState,
+        string $newState,
+        int $userId,
+        string $observations = ''
+    ): void {
+        $this->execute(
+            'INSERT INTO inv_traslado_bodegas_historial (
+                id_traslado, estado_anterior, estado_nuevo, usuario, fecha, observaciones
+             ) VALUES (:traslado, :anterior, :nuevo, :usuario, NOW(), :observaciones)',
+            [
+                'traslado' => $transferId,
+                'anterior' => $previousState,
+                'nuevo' => $newState,
+                'usuario' => $userId,
+                'observaciones' => $observations,
+            ]
+        );
+    }
+
+    public function getTransferHistory(int $transferId): array
+    {
+        return $this->fetchAll(
+            'SELECT estado_anterior, estado_nuevo, usuario, fecha, observaciones
+             FROM inv_traslado_bodegas_historial
+             WHERE id_traslado = :traslado ORDER BY id',
+            ['traslado' => $transferId]
+        );
+    }
+
+    public function updateDraftTransferState(int $transferId, string $state): void
+    {
+        $this->execute(
+            'UPDATE inv_traslado_bodegas SET estado = :estado WHERE id = :id AND estado = :estadoAnterior',
+            ['estado' => $state, 'id' => $transferId, 'estadoAnterior' => 'BORRADOR']
+        );
+    }
+
+    public function getTransfer(int $transferId, bool $lock = false): ?array
+    {
+        return $this->fetchOne(
+            'SELECT * FROM inv_traslado_bodegas WHERE id = :id LIMIT 1' . ($lock ? ' FOR UPDATE' : ''),
+            ['id' => $transferId]
+        );
+    }
+
+    public function getTransferDetails(int $transferId): array
+    {
+        return $this->fetchAll(
+            'SELECT d.id_producto AS idProducto, d.cantidad, p.nombre, p.barcode
+             FROM inv_traslado_bodegas_detalle d
+             INNER JOIN inv_mst_producto p ON p.id = d.id_producto
+             WHERE d.id_traslado = :traslado ORDER BY d.id_producto',
+            ['traslado' => $transferId]
+        );
+    }
+
+    public function updateTransferState(
+        int $transferId,
+        string $state,
+        string $actorColumn,
+        int $userId
+    ): void {
+        $allowedColumns = [
+            'usuario_despacho' => 'fecha_despacho',
+            'usuario_recepcion' => 'fecha_recepcion',
+        ];
+        if (!isset($allowedColumns[$actorColumn])) {
+            throw new \InvalidArgumentException('Campo de auditoria no permitido');
+        }
+
+        $dateColumn = $allowedColumns[$actorColumn];
+        $this->execute(
+            "UPDATE inv_traslado_bodegas
+             SET estado = :estado, {$actorColumn} = :usuario, {$dateColumn} = NOW()
+             WHERE id = :id",
+            ['estado' => $state, 'usuario' => $userId, 'id' => $transferId]
+        );
+    }
+
+    public function dispatchTransferStock(string $productId, int $warehouseId, float $quantity, int $userId): bool
+    {
+        $statement = $this->prepare(
+            'UPDATE inv_mst_producto_existencias
+             SET cant_actual = cant_actual - :cantidad,
+                 trasladoOut = trasladoOut + :cantidadMovimiento,
+                 ult_mov = :movimiento,
+                 usuario_edicion = :usuario,
+                 fecha_actualizacion = NOW()
+             WHERE id_producto = :producto AND id_bodega = :bodega AND cant_actual >= :minimo'
+        );
+        $statement->execute([
+            'cantidad' => $quantity,
+            'cantidadMovimiento' => $quantity,
+            'movimiento' => 'Despacho traslado entre bodegas',
+            'usuario' => $userId,
+            'producto' => trim($productId),
+            'bodega' => $warehouseId,
+            'minimo' => $quantity,
+        ]);
+
+        return $statement->rowCount() === 1;
+    }
+
+    public function receiveTransferStock(string $productId, int $warehouseId, float $quantity, int $userId): bool
+    {
+        $statement = $this->prepare(
+            'UPDATE inv_mst_producto_existencias
+             SET cant_actual = cant_actual + :cantidad,
+                 trasladoIn = trasladoIn + :cantidadMovimiento,
+                 ult_mov = :movimiento,
+                 usuario_edicion = :usuario,
+                 fecha_actualizacion = NOW()
+             WHERE id_producto = :producto AND id_bodega = :bodega'
+        );
+        $statement->execute([
+            'cantidad' => $quantity,
+            'cantidadMovimiento' => $quantity,
+            'movimiento' => 'Recepcion traslado entre bodegas',
+            'usuario' => $userId,
+            'producto' => trim($productId),
+            'bodega' => $warehouseId,
+        ]);
+
+        return $statement->rowCount() === 1;
+    }
+
+    public function listTransfers(array $filters, array $authorizedScopes = []): array
+    {
+        if ($authorizedScopes === []) {
+            return [];
+        }
+
+        $conditions = [];
+        $parameters = [];
+        $authorizedWarehouseIds = [];
+        foreach ($authorizedScopes as $scope) {
+            $warehouseId = (int) ($scope['idBodega'] ?? 0);
+            if ($warehouseId > 0) {
+                $authorizedWarehouseIds[$warehouseId] = true;
+            }
+        }
+
+        if ($authorizedWarehouseIds === []) {
+            return [];
+        }
+
+        $sourcePlaceholders = [];
+        $destinationPlaceholders = [];
+        foreach (array_keys($authorizedWarehouseIds) as $index => $warehouseId) {
+            $sourceKey = 'scope_source_warehouse_' . $index;
+            $destinationKey = 'scope_destination_warehouse_' . $index;
+            $sourcePlaceholders[] = ':' . $sourceKey;
+            $destinationPlaceholders[] = ':' . $destinationKey;
+            $parameters[$sourceKey] = $warehouseId;
+            $parameters[$destinationKey] = $warehouseId;
+        }
+        $conditions[] = '(t.id_bodega_origen IN (' . implode(', ', $sourcePlaceholders) . ')
+            OR t.id_bodega_destino IN (' . implode(', ', $destinationPlaceholders) . '))';
+
+        foreach ([
+            'estado' => 't.estado',
+            'origen' => 't.id_bodega_origen',
+            'destino' => 't.id_bodega_destino',
+        ] as $key => $column) {
+            if (($filters[$key] ?? '') !== '') {
+                $conditions[] = "{$column} = :{$key}";
+                $parameters[$key] = $filters[$key];
+            }
+        }
+        if (($filters['desde'] ?? '') !== '') {
+            $conditions[] = 't.fecha_creacion >= :desde';
+            $parameters['desde'] = $filters['desde'] . ' 00:00:00';
+        }
+        if (($filters['hasta'] ?? '') !== '') {
+            $conditions[] = 't.fecha_creacion <= :hasta';
+            $parameters['hasta'] = $filters['hasta'] . ' 23:59:59';
+        }
+        if (($filters['numero'] ?? '') !== '') {
+            $conditions[] = 't.numero LIKE :numero';
+            $parameters['numero'] = '%' . $filters['numero'] . '%';
+        }
+        if (($filters['usuario'] ?? '') !== '') {
+            $conditions[] = '(t.usuario_creacion = :usuarioCreador
+                OR t.usuario_despacho = :usuarioDespacho
+                OR t.usuario_recepcion = :usuarioRecepcion)';
+            $parameters['usuarioCreador'] = $filters['usuario'];
+            $parameters['usuarioDespacho'] = $filters['usuario'];
+            $parameters['usuarioRecepcion'] = $filters['usuario'];
+        }
+        if (($filters['producto'] ?? '') !== '') {
+            $conditions[] = 'EXISTS (
+                SELECT 1 FROM inv_traslado_bodegas_detalle d
+                WHERE d.id_traslado = t.id
+                  AND (d.id_producto = :productoId OR d.id_producto IN (
+                    SELECT p.id FROM inv_mst_producto p
+                    WHERE p.nombre LIKE :productoNombre OR p.barcode LIKE :productoBarcode
+                  ))
+            )';
+            $search = '%' . $filters['producto'] . '%';
+            $parameters['productoId'] = $filters['producto'];
+            $parameters['productoNombre'] = $search;
+            $parameters['productoBarcode'] = $search;
+        }
+
+        $where = $conditions === [] ? '' : ' WHERE ' . implode(' AND ', $conditions);
+        $limit = max(1, min(200, (int) ($filters['limit'] ?? 50)));
+        return $this->fetchAll(
+            "SELECT t.*, bo.nombre AS bodega_origen, bd.nombre AS bodega_destino,
+                    (SELECT COUNT(*) FROM inv_traslado_bodegas_detalle d WHERE d.id_traslado = t.id) AS productos_diferentes
+             FROM inv_traslado_bodegas t
+             INNER JOIN inv_bodegas bo ON bo.id = t.id_bodega_origen
+             INNER JOIN inv_bodegas bd ON bd.id = t.id_bodega_destino
+             {$where}
+             ORDER BY t.id DESC
+             LIMIT {$limit}",
+            $parameters
+        );
+    }
+
+    public function decreaseProductExistence(int $existenceId, float $quantity): bool
+    {
+        $statement = $this->prepare(
+            'UPDATE inv_mst_producto_existencias
+             SET cant_actual = (cant_actual - :cantidad),
+                 ventas = (ventas + :cantidad)
+             WHERE id = :existencia AND cant_actual >= :cantidadMinima'
+        );
+        $statement->execute([
+            'cantidad' => $quantity,
+            'existencia' => $existenceId,
+            'cantidadMinima' => $quantity,
+        ]);
+
+        return $statement->rowCount() === 1;
     }
 
     public function getProductRowById(string $productId): ?array

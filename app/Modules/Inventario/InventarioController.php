@@ -63,15 +63,129 @@ class InventarioController
     public function transferBetweenWarehouses(): void
     {
         try {
+            $items = $this->request->input('items', []);
+            if (is_string($items)) {
+                $items = json_decode($items, true) ?: [];
+            }
+            if (!is_array($items)) {
+                $items = [];
+            }
+
             Response::ok($this->service->transferBetweenWarehouses(
                 sourceWarehouseId: (int) $this->request->input('id_bodega_origen', 0),
                 targetWarehouseId: (int) $this->request->input('id_bodega_destino', 0),
                 productId: (string) $this->request->input('id_producto', ''),
                 quantity: (float) $this->request->input('cantidad', 0),
-                userId: (int) $this->request->input('id_usuario', 0)
+                userId: (int) $this->request->input('id_usuario', 0),
+                items: $items
             ));
         } catch (\Exception $e) {
             Response::fail('TRASLADO_ENTRE_BODEGAS_ERROR', $e->getMessage());
+        }
+    }
+
+    public function createWarehouseTransferDraft(): void
+    {
+        try {
+            $payload = $this->request->all();
+            $items = $this->request->input('items', []);
+            if (is_string($items)) {
+                $items = json_decode($items, true);
+            }
+            $payload['items'] = is_array($items) ? $items : [];
+            Response::ok($this->service->createWarehouseTransferDraft($payload));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADO_BORRADOR_ERROR', $e->getMessage(), 400, null, $e);
+        }
+    }
+
+    public function updateWarehouseTransferDraft(): void
+    {
+        try {
+            $payload = $this->request->all();
+            $items = $this->request->input('items', []);
+            if (is_string($items)) {
+                $items = json_decode($items, true);
+            }
+            $payload['items'] = is_array($items) ? $items : [];
+            Response::ok($this->service->updateWarehouseTransferDraft(
+                (int) $this->request->input('id_traslado', 0),
+                $payload
+            ));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADO_BORRADOR_ACTUALIZAR_ERROR', $e->getMessage(), 400, null, $e);
+        }
+    }
+
+    public function dispatchWarehouseTransfer(): void
+    {
+        try {
+            $payload = $this->request->all();
+            $items = $this->request->input('items', []);
+            if (is_string($items)) {
+                $items = json_decode($items, true);
+            }
+            $payload['items'] = is_array($items) ? $items : [];
+            Response::ok($this->service->dispatchWarehouseTransfer(
+                (int) $this->request->input('id_traslado', 0),
+                $payload
+            ));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADO_DESPACHO_ERROR', $e->getMessage(), 400, null, $e);
+        }
+    }
+
+    public function receiveWarehouseTransfer(): void
+    {
+        try {
+            Response::ok($this->service->receiveWarehouseTransfer(
+                (int) $this->request->input('id_traslado', 0),
+                (string) $this->request->input('observaciones', '')
+            ));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADO_RECEPCION_ERROR', $e->getMessage(), 400, null, $e);
+        }
+    }
+
+    public function cancelWarehouseTransfer(): void
+    {
+        try {
+            Response::ok($this->service->cancelWarehouseTransfer(
+                (int) $this->request->input('id_traslado', 0),
+                (string) $this->request->input('observaciones', '')
+            ));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADO_CANCELACION_ERROR', $e->getMessage(), 400, null, $e);
+        }
+    }
+
+    public function listWarehouseTransfers(): void
+    {
+        try {
+            Response::ok($this->service->listWarehouseTransfers([
+                'estado' => (string) $this->request->input('estado', ''),
+                'origen' => (string) $this->request->input('id_bodega_origen', ''),
+                'destino' => (string) $this->request->input('id_bodega_destino', ''),
+                'desde' => (string) $this->request->input('desde', ''),
+                'hasta' => (string) $this->request->input('hasta', ''),
+                'numero' => (string) $this->request->input('numero', ''),
+                'producto' => (string) $this->request->input('producto', ''),
+                'usuario' => (string) $this->request->input('usuario', ''),
+                'limit' => (int) $this->request->input('limit', 50),
+            ]));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADOS_HISTORIAL_ERROR', $e->getMessage(), 400, null, $e);
+        }
+    }
+
+    public function getWarehouseTransfer(): void
+    {
+        try {
+            Response::ok($this->service->getWarehouseTransfer(
+                (int) $this->request->input('id_traslado', 0)
+            ));
+        } catch (\Throwable $e) {
+            Response::fail('TRASLADO_DETALLE_ERROR', $e->getMessage(), 400, null, $e);
         }
     }
 

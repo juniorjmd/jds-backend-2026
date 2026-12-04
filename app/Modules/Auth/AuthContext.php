@@ -14,7 +14,11 @@ final class AuthContext
         $this->repository ??= new AuthRepository();
     }
 
-    public function resolve(Request $request): array
+    public function resolve(
+        Request $request,
+        bool $useRequestInvoker = true,
+        ?string $requiredResource = null
+    ): array
     {
         $token = $this->resolveToken($request);
 
@@ -61,7 +65,9 @@ final class AuthContext
             );
         }
 
-        $invoker = trim((string) $request->input('invoker', ''));
+        $invoker = $useRequestInvoker
+            ? trim((string) $request->input('invoker', ''))
+            : '';
         $permissionRows = $this->repository->getPerfilRecursos(
             (int) ($user['id_perfil'] ?? 0),
             $invoker !== '' ? $invoker : null
@@ -71,6 +77,14 @@ final class AuthContext
             return $this->fail(
                 'USER_WITHOUT_PERMISSIONS',
                 'Usuario sin permisos asignados',
+                403
+            );
+        }
+
+        if ($requiredResource !== null && !$this->hasResourcePermission($permissionRows, $requiredResource)) {
+            return $this->fail(
+                'RESOURCE_PERMISSION_REQUIRED',
+                'El usuario no tiene permisos para este recurso',
                 403
             );
         }
@@ -99,6 +113,40 @@ final class AuthContext
             'compact_user' => $compactUser,
             'full_user' => $fullUser,
         ];
+    }
+
+    public function getUserWarehouseScopes(int $userId): array
+    {
+        return $this->repository->getUserWarehouseScopes($userId);
+    }
+
+    public function getUserSalesWarehouseScopes(int $userId): array
+    {
+        return $this->repository->getUserSalesWarehouseScopes($userId);
+    }
+
+    private function hasResourcePermission(array $permissionRows, string $resource): bool
+    {
+        $resource = strtolower(trim($resource, " \t\n\r\0\x0B/"));
+        if ($resource === '') {
+            return false;
+        }
+
+        foreach ($permissionRows as $row) {
+            $name = strtolower((string) ($row['nombre_recurso'] ?? ''));
+            $displayName = strtolower((string) ($row['display_nombre'] ?? ''));
+            $paths = array_map(
+                static fn (string $path): string => strtolower(trim($path, " \t\n\r\0\x0B/")),
+                explode(',', (string) ($row['arrayDir'] ?? ''))
+            );
+            if ($name === $resource
+                || $displayName === $resource
+                || in_array($resource, $paths, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function resolveToken(Request $request): ?string

@@ -17,12 +17,17 @@ final class LegacyCrudService
 
     public function select(): array
     {
+        $this->requireUser();
+        $this->assertStockTableNotDirectlyReadable($this->table());
+        $limit = $this->normalizeLimit($this->request->input('_limit'));
+        $offset = $this->normalizeOffset($this->request->input('_offset'), $limit);
         $rows = $this->repository->select(
             table: $this->table(),
             columns: $this->columns(),
             where: $this->normalizeWhere($this->request->input('_where', [])),
             orderBy: $this->normalizeOrderBy($this->request->input('_orderBy', [])),
-            limit: $this->normalizeLimit($this->request->input('_limit'))
+            limit: $limit,
+            offset: $offset
         );
 
         return $this->formatRows($rows);
@@ -31,6 +36,7 @@ final class LegacyCrudService
     public function selectByLoggedUser(): array
     {
         $context = $this->requireUser();
+        $this->assertStockTableNotDirectlyReadable($this->table());
         $column = (string) $this->request->input('_columnaUsuario', 'usuario');
         $where = $this->normalizeWhere($this->request->input('_where', []));
         $where[] = [
@@ -39,12 +45,15 @@ final class LegacyCrudService
             'dato' => (int) ($context['full_user']['ID'] ?? 0),
         ];
 
+        $limit = $this->normalizeLimit($this->request->input('_limit'));
+        $offset = $this->normalizeOffset($this->request->input('_offset'), $limit);
         $rows = $this->repository->select(
             table: $this->table(),
             columns: $this->columns(),
             where: $where,
             orderBy: $this->normalizeOrderBy($this->request->input('_orderBy', [])),
-            limit: $this->normalizeLimit($this->request->input('_limit'))
+            limit: $limit,
+            offset: $offset
         );
 
         return $this->formatRows($rows);
@@ -52,6 +61,7 @@ final class LegacyCrudService
 
     public function selectMany(): array
     {
+        $this->requireUser();
         $tables = $this->request->input('_tablas', []);
         if (!is_array($tables) || $tables === []) {
             throw new RuntimeException('Debe enviar _tablas');
@@ -59,7 +69,9 @@ final class LegacyCrudService
 
         $results = [];
         foreach ($tables as $table) {
-            $results[] = $this->repository->select((string) $table);
+            $tableName = (string) $table;
+            $this->assertStockTableNotDirectlyReadable($tableName);
+            $results[] = $this->repository->select($tableName);
         }
 
         return [
@@ -70,11 +82,15 @@ final class LegacyCrudService
 
     public function insert(): array
     {
+        $this->requireUser();
+        $this->assertStockTableNotDirectlyWritable($this->table());
         return $this->repository->insert($this->table(), $this->normalizeArrayData($this->request->input('_arraydatos', [])));
     }
 
     public function update(): array
     {
+        $this->requireUser();
+        $this->assertStockTableNotDirectlyWritable($this->table());
         return $this->repository->update(
             $this->table(),
             $this->normalizeArrayData($this->request->input('_arraydatos', [])),
@@ -84,6 +100,8 @@ final class LegacyCrudService
 
     public function delete(): array
     {
+        $this->requireUser();
+        $this->assertStockTableNotDirectlyWritable($this->table());
         return $this->repository->delete(
             $this->table(),
             $this->normalizeWhere($this->request->input('_where', []))
@@ -92,21 +110,170 @@ final class LegacyCrudService
 
     public function procedure(): array
     {
+        $this->requireUser();
         $procedure = (string) $this->request->input('_procedure', '');
         if ($procedure === '') {
             throw new RuntimeException('Debe enviar _procedure');
         }
 
-        $rows = $this->repository->executeProcedure(
-            $procedure,
-            array_values($this->normalizeArrayData($this->request->input('_arraydatos', [])))
-        );
+        $procedureName = strtolower(trim($procedure));
+        $blockedStockProcedures = [
+            'sp_trasladar_producto',
+            'sp_devolver_producto',
+            'sp_devolver_producto_cotizacion',
+            'sp_devolver_producto_devolucion',
+            'sp_devolver_producto_nota_debito',
+            'sp_facturar_orden_compra',
+            'sp_cerrar_inventario_candidate_20261203',
+        ];
+        if (in_array($procedureName, $blockedStockProcedures, true)) {
+            throw new RuntimeException(
+                'El procedimiento modifica existencias y solo puede ejecutarse desde el flujo transaccional autorizado'
+            );
+        }
+
+        $parameters = array_values($this->normalizeArrayData($this->request->input('_arraydatos', [])));
+        if ($procedureName === 'sp_cerrar_inventario') {
+            $context = $this->authContext->resolve($this->request, false, 'inventario_cerrar');
+            if (($context['success'] ?? false) !== true) {
+                throw new RuntimeException('Usuario no autorizado para cerrar inventarios');
+            }
+
+            $userId = (int) ($context['full_user']['ID'] ?? 0);
+            if ($userId <= 0 || count($parameters) !== 7) {
+                throw new RuntimeException('Parametros invalidos para cerrar el inventario');
+            }
+
+            $warehouseId = (int) ($parameters[1] ?? 0);
+            $inventoryName = trim((string) ($parameters[2] ?? ''));
+            $description = (string) ($parameters[3] ?? '');
+            $inventoryType = (int) ($parameters[4] ?? 0);
+            $requestId = trim((string) ($parameters[5] ?? ''));
+            $items = json_decode((string) ($parameters[6] ?? ''), true);
+            if (!preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i', $requestId)
+                || !is_array($items)
+                || !in_array($inventoryType, [1, 2], true)
+                || $inventoryName === '') {
+                throw new RuntimeException('Payload invalido para cerrar el inventario');
+            }
+
+            $hasWarehouseAccess = false;
+            foreach ($this->authContext->getUserWarehouseScopes($userId) as $scope) {
+                if ((int) ($scope['idBodega'] ?? 0) === $warehouseId) {
+                    $hasWarehouseAccess = true;
+                    break;
+                }
+            }
+            if (!$hasWarehouseAccess) {
+                throw new RuntimeException('No tiene acceso a la bodega solicitada');
+            }
+
+            $normalizedItems = $this->normalizeInventoryCloseItems($items, $inventoryType);
+            $hasNegativeAdjustment = $inventoryType === 2
+                && array_filter(
+                    $normalizedItems,
+                    static fn (array $item): bool => (float) $item['cantidad'] < 0
+                ) !== [];
+            if ($hasNegativeAdjustment) {
+                if (trim($description) === '') {
+                    throw new RuntimeException('Debe indicar el motivo de los ajustes negativos');
+                }
+
+                $adjustmentPermission = $this->authContext->resolve(
+                    $this->request,
+                    false,
+                    'inventario_ajuste_negativo'
+                );
+                if (($adjustmentPermission['success'] ?? false) !== true) {
+                    throw new RuntimeException('Usuario no autorizado para aplicar ajustes negativos');
+                }
+            }
+            $pendingItems = $this->normalizeInventoryCloseItems(
+                $this->repository->getPendingInventoryItems($userId, $warehouseId),
+                $inventoryType
+            );
+            if ($pendingItems !== [] && $pendingItems !== $normalizedItems) {
+                throw new RuntimeException('Los productos enviados no coinciden con la precarga de inventario');
+            }
+
+            $canonicalPayload = json_encode([
+                'usuario' => $userId,
+                'bodega' => $warehouseId,
+                'nombre' => $inventoryName,
+                'descripcion' => $description,
+                'tipo' => $inventoryType,
+                'items' => $normalizedItems,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+            $rows = $this->repository->executeInventoryCloseProcedure(
+                'sp_cerrar_inventario_candidate_20261203',
+                [
+                    $requestId,
+                    hash('sha256', $canonicalPayload, true),
+                    $userId,
+                    $warehouseId,
+                    $inventoryName,
+                    $description,
+                    $inventoryType,
+                ],
+                $warehouseId
+            );
+        } else {
+            $rows = $this->repository->executeProcedure($procedure, $parameters);
+        }
 
         return $this->formatRows($rows);
     }
 
+    private function normalizeInventoryCloseItems(array $items, int $inventoryType): array
+    {
+        $quantities = [];
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                throw new RuntimeException('Cada linea del inventario debe ser un objeto');
+            }
+
+            $productId = trim((string) ($item['cod_producto'] ?? $item['idProducto'] ?? $item['id_producto'] ?? ''));
+            $rawQuantity = $item['cantidad'] ?? null;
+            if ($productId === '' || !is_numeric($rawQuantity)) {
+                throw new RuntimeException('Producto o cantidad invalida en el inventario');
+            }
+
+            $quantity = (float) $rawQuantity;
+            if (!is_finite($quantity)
+                || ($inventoryType === 1 && $quantity < 0)
+                || ($inventoryType === 2 && $quantity === 0.0)
+                || abs($quantity) > 99999999.99
+                || abs(($quantity * 100) - round($quantity * 100)) >= 0.000001) {
+                throw new RuntimeException('Cantidad invalida para el tipo de inventario');
+            }
+
+            $quantities[$productId] = ($quantities[$productId] ?? 0.0) + $quantity;
+            if ($quantities[$productId] > 99999999.99) {
+                throw new RuntimeException('Cantidad acumulada invalida para el inventario');
+            }
+        }
+
+        ksort($quantities, SORT_STRING);
+        $normalized = [];
+        foreach ($quantities as $productId => $quantity) {
+            if (($inventoryType === 2 && $quantity === 0.0)
+                || abs($quantity) > 99999999.99) {
+                throw new RuntimeException('Cantidad acumulada invalida para el inventario');
+            }
+            $normalized[] = [
+                'producto' => $productId,
+                'cantidad' => number_format($quantity, 2, '.', ''),
+            ];
+        }
+
+        return $normalized;
+    }
+
     public function insertSelect(): array
     {
+        $this->requireUser();
+        $this->assertStockTableNotDirectlyWritable($this->table());
         $result = $this->repository->insertSelect(
             table: $this->table(),
             tableSelect: (string) $this->request->input('_tablaSelect', ''),
@@ -294,6 +461,26 @@ final class LegacyCrudService
         return $context;
     }
 
+    private function assertStockTableNotDirectlyWritable(string $table): void
+    {
+        if (in_array(strtolower(trim($table)), [
+            'inv_mst_producto_existencias',
+            'vw_inv_mst_producto_existencias',
+        ], true)) {
+            throw new RuntimeException('Las existencias solo pueden modificarse mediante una operacion de inventario');
+        }
+    }
+
+    private function assertStockTableNotDirectlyReadable(string $table): void
+    {
+        if (in_array(strtolower(trim($table)), [
+            'inv_mst_producto_existencias',
+            'vw_inv_mst_producto_existencias',
+        ], true)) {
+            throw new RuntimeException('Consulte existencias mediante una operacion de inventario autorizada');
+        }
+    }
+
     private function table(): string
     {
         $table = (string) $this->request->input('_tabla', '');
@@ -336,6 +523,29 @@ final class LegacyCrudService
 
         $value = (int) $limit;
         return $value > 0 ? $value : null;
+    }
+
+    private function normalizeOffset(mixed $offset, ?int $limit): ?int
+    {
+        if ($offset === null || $offset === '') {
+            return null;
+        }
+
+        if ($limit === null || $limit <= 0 || is_array($offset) || !is_scalar($offset)) {
+            throw new RuntimeException('_offset requiere un _limit positivo');
+        }
+
+        $rawOffset = (string) $offset;
+        if (!preg_match('/^(0|[1-9][0-9]*)$/', $rawOffset)) {
+            throw new RuntimeException('_offset debe ser un entero no negativo');
+        }
+
+        $value = filter_var($rawOffset, FILTER_VALIDATE_INT);
+        if ($value === false || $value < 0) {
+            throw new RuntimeException('_offset debe ser un entero no negativo');
+        }
+
+        return $value;
     }
 
     private function normalizeArrayData(mixed $payload): array

@@ -32,14 +32,31 @@ class InventarioServiceTest
                 return $this->userData;
             }
 
-            public function resolve($request): array
+            public function resolve($request, bool $useRequestInvoker = true, ?string $requiredResource = null): array
             {
                 return $this->userData === null
                     ? ['success' => false]
                     : ['success' => true, 'compact_user' => [
                         'id' => $this->userData['ID'] ?? 1,
                         'nombre' => $this->userData['USUARIO'] ?? 'admin',
+                        'permisos' => [['nombre_recurso' => 'Inventarios', 'direccion' => ['/home/admin/inventarios']]],
                     ]];
+            }
+
+            public function getUserWarehouseScopes(int $userId): array
+            {
+                return [
+                    ['idEstablecimiento' => 1, 'idBodega' => 1],
+                    ['idEstablecimiento' => 1, 'idBodega' => 2],
+                ];
+            }
+
+            public function getUserSalesWarehouseScopes(int $userId): array
+            {
+                return [
+                    ['idBodega' => 1],
+                    ['idBodega' => 2],
+                ];
             }
         };
     }
@@ -47,6 +64,8 @@ class InventarioServiceTest
     private function createFakeRepository(): object
     {
         return new class {
+            public array $savedPrechartRows = [];
+
             public function getCategories(): array
             {
                 return [
@@ -116,7 +135,10 @@ class InventarioServiceTest
                 return [[
                     'producto' => json_encode(['id' => $productId, 'nombre' => 'Producto', 'tipo_producto' => 1]),
                     'precios' => json_encode([['precio_con_iva' => 12000]]),
-                    'existencias' => json_encode([['cant_actual' => 9, 'id_bodega' => 1]]),
+                    'existencias' => json_encode([
+                        ['cant_actual' => 9, 'id_bodega' => 1],
+                        ['cant_actual' => 99, 'id_bodega' => 99],
+                    ]),
                 ]];
             }
 
@@ -140,9 +162,24 @@ class InventarioServiceTest
                 return ['nombreBodega' => 'Bodega principal', 'idProducto' => $productId, 'existencia' => 5, 'idBodega' => $warehouseId];
             }
 
+            public function getWarehouseIdForDocumentLine(int $lineId): ?int
+            {
+                return 1;
+            }
+
             public function getProductExistenceRow(string $productId, int $warehouseId): ?array
             {
                 return ['id' => 77, 'id_producto' => $productId, 'id_bodega' => $warehouseId, 'cant_actual' => 5, 'ventas' => 0];
+            }
+
+            public function lockActiveWarehouse(int $warehouseId): bool
+            {
+                return in_array($warehouseId, [1, 2], true);
+            }
+
+            public function lockActiveProduct(string $productId): bool
+            {
+                return $productId !== '';
             }
 
             public function createProductExistence(string $productId, int $warehouseId): bool
@@ -219,6 +256,7 @@ class InventarioServiceTest
 
             public function savePrechartRow(string $productId, int $userId, float $quantity, int $warehouseId): bool
             {
+                $this->savedPrechartRows[] = compact('productId', 'userId', 'quantity', 'warehouseId');
                 return true;
             }
 
@@ -293,6 +331,8 @@ class InventarioServiceTest
         $this->testLegacyStockMoveCompatibility();
         $this->testLegacyStockMoveDevolucionCompatibility();
         $this->testProductsFiltersAndCatalogs();
+        $this->testProductDetailScopesExistences();
+        $this->testPrechartAcceptsPhysicalZeroAndRejectsInvalidCounts();
         $this->testServiceRequiresAuthentication();
 
         $this->printSummary();
@@ -311,6 +351,13 @@ class InventarioServiceTest
                 'recordStockMove',
                 'recordStockMoveDevolución',
                 'transferBetweenWarehouses',
+                'createWarehouseTransferDraft',
+                'updateWarehouseTransferDraft',
+                'dispatchWarehouseTransfer',
+                'receiveWarehouseTransfer',
+                'cancelWarehouseTransfer',
+                'listWarehouseTransfers',
+                'getWarehouseTransfer',
                 'getCategories',
                 'cancelPrechart',
                 'savePrechart',
@@ -519,6 +566,97 @@ class InventarioServiceTest
         }
     }
 
+    private function testProductDetailScopesExistences(): void
+    {
+        echo "TEST 8: Product detail hides existences outside user scope... ";
+
+        try {
+            $request = new \App\Core\Http\Request('POST', [], [], [], []);
+            $service = new \App\Modules\Inventario\Services\InventarioService(
+                $request,
+                $this->createMockAuthContext(['ID' => 1]),
+                $this->createFakeRepository()
+            );
+            $result = $service->getProductById('101');
+            $existences = $result['product']['existencias'] ?? [];
+
+            if (count($existences) !== 1 || (int) ($existences[0]['id_bodega'] ?? 0) !== 1) {
+                throw new \Exception('Product detail exposed an unauthorized warehouse');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testPrechartAcceptsPhysicalZeroAndRejectsInvalidCounts(): void
+    {
+        echo "TEST 9: prechart accepts zero physical counts and rejects invalid quantities... ";
+
+        try {
+            $repository = $this->createFakeRepository();
+            $service = new \App\Modules\Inventario\Services\InventarioService(
+                new \App\Core\Http\Request('POST', [], [], [], []),
+                $this->createMockAuthContext(['ID' => 1]),
+                $repository
+            );
+            $result = $service->savePrechart([], 0, [
+                'cod_producto' => '101',
+                'cantidad' => 0,
+                'bodega' => ['id' => 1],
+                'tipoInventario' => 1,
+            ]);
+
+            if (($result['count'] ?? 0) !== 1
+                || count($repository->savedPrechartRows) !== 1
+                || $repository->savedPrechartRows[0]['quantity'] !== 0.0) {
+                throw new \Exception('Zero physical count was not persisted');
+            }
+
+            try {
+                $service->savePrechart([], 0, [
+                    'cod_producto' => '101',
+                    'cantidad' => 0,
+                    'bodega' => ['id' => 1],
+                    'tipoInventario' => 2,
+                ]);
+                throw new \Exception('Zero incremental adjustment should be rejected');
+            } catch (\Exception $exception) {
+                if ($exception->getMessage() === 'Zero incremental adjustment should be rejected') {
+                    throw $exception;
+                }
+                if ($exception->getMessage() !== 'Producto, bodega o cantidad invalida para el inventario') {
+                    throw $exception;
+                }
+            }
+            try {
+                $service->savePrechart([], 0, [
+                    'cod_producto' => '101',
+                    'cantidad' => -1,
+                    'bodega' => ['id' => 1],
+                    'tipoInventario' => 1,
+                ]);
+                throw new \Exception('Negative physical count should be rejected');
+            } catch (\Exception $exception) {
+                if ($exception->getMessage() === 'Negative physical count should be rejected') {
+                    throw $exception;
+                }
+                if ($exception->getMessage() !== 'Producto, bodega o cantidad invalida para el inventario') {
+                    throw $exception;
+                }
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
     private function testServiceRequiresAuthentication(): void
     {
         echo "TEST 5: All methods require authentication... ";
@@ -535,6 +673,13 @@ class InventarioServiceTest
                 ['recordStockMove', [0, 0, 0]],
                 ['recordStockMoveDevolución', [0, 0, 0]],
                 ['transferBetweenWarehouses', [1, 2, '101', 1]],
+                ['createWarehouseTransferDraft', [[]]],
+                ['updateWarehouseTransferDraft', [1, []]],
+                ['dispatchWarehouseTransfer', [1]],
+                ['receiveWarehouseTransfer', [1]],
+                ['cancelWarehouseTransfer', [1]],
+                ['listWarehouseTransfers', []],
+                ['getWarehouseTransfer', [1]],
                 ['getCategories', []],
                 ['cancelPrechart', [0]],
                 ['savePrechart', [[], 0]],

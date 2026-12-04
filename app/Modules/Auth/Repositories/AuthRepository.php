@@ -12,6 +12,23 @@ use App\Modules\Auth\Queries\ValidateKeyQuery;
 
 final class AuthRepository extends BaseRepository
 {
+    public function beginTransaction(): bool
+    {
+        return parent::beginTransaction();
+    }
+
+    public function commitTransaction(): bool
+    {
+        return $this->commit();
+    }
+
+    public function rollbackTransaction(): void
+    {
+        if ($this->db->inTransaction()) {
+            $this->rollBack();
+        }
+    }
+
     public function login(string $usuario, string $passwordSha1, string $llave): array
     {
         return $this->callProcedure(
@@ -31,6 +48,35 @@ final class AuthRepository extends BaseRepository
         return $this->fetchAll(
             $query->toSql(),
             $query->getParams()
+        );
+    }
+
+    public function getUserWarehouseScopes(int $userId): array
+    {
+        if ($userId <= 0) {
+            return [];
+        }
+
+        return $this->fetchAll(
+            'SELECT id_bodega AS idBodega
+             FROM rel_usuario_bodegas
+             WHERE id_usuario = :usuario AND estado = 1',
+            ['usuario' => $userId]
+        );
+    }
+
+    public function getUserSalesWarehouseScopes(int $userId): array
+    {
+        if ($userId <= 0) {
+            return [];
+        }
+
+        return $this->fetchAll(
+            'SELECT DISTINCT c.idBodegaStock AS idBodega
+             FROM rel_usuario_cajas r
+             INNER JOIN vw_cajas c ON c.id = r.idCaja
+             WHERE r.idUsuario = :usuario AND c.idBodegaStock > 0',
+            ['usuario' => $userId]
         );
     }
 

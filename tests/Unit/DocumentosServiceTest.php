@@ -17,10 +17,23 @@ class DocumentosServiceAuthContextStub
             ? ['success' => true, 'compact_user' => ['id' => 123]]
             : ['success' => false, 'message' => 'Usuario no autenticado', 'status' => 401];
     }
+
+    public function getUserWarehouseScopes(int $userId): array
+    {
+        return [['idBodega' => 5, 'idEstablecimiento' => 10]];
+    }
+
+    public function getUserSalesWarehouseScopes(int $userId): array
+    {
+        return [['idBodega' => 5]];
+    }
 }
 
 class DocumentosRepositoryStub extends DocumentosRepository
 {
+    public array $lockOrder = [];
+    public array $productTypes = [];
+
     public function __construct(
         private array $userDocuments = [],
         private array $createdDocuments = [],
@@ -38,7 +51,8 @@ class DocumentosRepositoryStub extends DocumentosRepository
         private array $documentViews = [],
         private array $creditMovements = [],
         private array $summaryResults = [],
-        private array $customerOrders = []
+        private array $customerOrders = [],
+        private array $existenceWarehouses = []
     ) {
     }
 
@@ -87,7 +101,35 @@ class DocumentosRepositoryStub extends DocumentosRepository
     public function createQuotationByUser(int $userId, int $documentId): array { return $this->procedureResults['SP_CREAR_DOCUMENTO_COTIZACION'] ?? [['_result' => 100, 'msg' => 'Cotización creada']]; }
     public function getDocumentObjectRow(int $documentId): ?array { return $this->documentRows[$documentId] ?? null; }
     public function getDocumentLine(int $lineId): ?array { return $this->documentLines[$lineId] ?? null; }
+    public function getDocumentLineForUpdate(int $lineId): ?array
+    {
+        $this->lockOrder[] = 'line';
+        return $this->documentLines[$lineId] ?? null;
+    }
+    public function lockProductForUpdate(string $productId): bool
+    {
+        $this->lockOrder[] = 'product';
+        return true;
+    }
+    public function getProductType(string $productId): ?int { return $this->productTypes[$productId] ?? 1; }
+    public function getProductTypeForUpdate(string $productId): ?int
+    {
+        $this->lockOrder[] = 'product';
+        return $this->productTypes[$productId] ?? 1;
+    }
+    public function lockExistenceForUpdate(int $existenceId, string $productId, int $warehouseId): bool
+    {
+        $this->lockOrder[] = 'existence';
+        return true;
+    }
+    public function getWarehouseIdForExistence(int $existenceId): ?int { return $this->existenceWarehouses[$existenceId] ?? ($existenceId > 0 ? 5 : null); }
+    public function lockActiveWarehouse(int $warehouseId): bool
+    {
+        $this->lockOrder[] = 'warehouse';
+        return $warehouseId === 5;
+    }
     public function getDocumentViewByCode(string $documentCode): ?array { return $this->documentViews[$documentCode] ?? null; }
+    public function userOwnsDocument(int $userId, int $documentId): bool { return true; }
     public function getCreditMovementByInvoice(int $invoiceId): ?array { return $this->creditMovements[$invoiceId] ?? null; }
     public function insertDocumentLine(array $line): int { return 1; }
     public function updateDocumentTypeByName(int $documentId, string $typeName, bool $touchDateTime = false): bool { return true; }
@@ -126,6 +168,7 @@ class DocumentosServiceTest
         $this->testCreateCreditAbonoDocumentReturnsDocumentoFinal();
         $this->testCreatePayableCreditAbonoDocumentReturnsDocumentoFinal();
         $this->testCreateDevolucionDocumentReturnsDocumentoFinal();
+        $this->testCreateDevolucionRejectsUnassignedWarehouse();
         $this->testCreateNotaDebitoDocumentReturnsDocumentoFinal();
         $this->testCloseRemisionDocumentReturnsDocumentoFinal();
         $this->testSendDocumentToDeliveryReturnsAffected();
@@ -136,6 +179,7 @@ class DocumentosServiceTest
         $this->testLegacyResumenClienteResolvesOrders();
         $this->testLegacyResumenVentasHorasUsesHourProcedure();
         $this->testLegacyResumenVentasIgnoresEmptyHours();
+        $this->testCancelDocumentAllowsServiceLineWithoutExistence();
 
         $this->printSummary();
         exit($this->failCount === 0 ? 0 : 1);
@@ -448,7 +492,7 @@ class DocumentosServiceTest
 
     private function testChangeDocumentBoxValidatesPayload(): void
     {
-        echo "TEST 20: changeDocumentBox validates payload... ";
+        echo "TEST 21: changeDocumentBox validates payload... ";
 
         try {
             $result = $this->service(true, new DocumentosRepositoryStub())->changeDocumentBox([
@@ -480,7 +524,7 @@ class DocumentosServiceTest
 
     private function testLegacyResumenVentasReturnsLegacyPayload(): void
     {
-        echo "TEST 21: getLegacySummary returns legacy payload for ventas... ";
+        echo "TEST 22: getLegacySummary returns legacy payload for ventas... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -513,7 +557,7 @@ class DocumentosServiceTest
 
     private function testLegacyResumenClienteResolvesOrders(): void
     {
-        echo "TEST 22: getLegacySummary resolves customer orders... ";
+        echo "TEST 23: getLegacySummary resolves customer orders... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -548,7 +592,7 @@ class DocumentosServiceTest
 
     private function testLegacyResumenVentasHorasUsesHourProcedure(): void
     {
-        echo "TEST 23: getLegacySummary uses hour procedure when hours are present... ";
+        echo "TEST 24: getLegacySummary uses hour procedure when hours are present... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -583,7 +627,7 @@ class DocumentosServiceTest
 
     private function testLegacyResumenVentasIgnoresEmptyHours(): void
     {
-        echo "TEST 24: getLegacySummary ignores empty hour filters... ";
+        echo "TEST 25: getLegacySummary ignores empty hour filters... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -669,6 +713,19 @@ class DocumentosServiceTest
                 ]],
                 documentRows: [
                     81 => ['objeto' => json_encode(['orden' => 81, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
+                ],
+                documentLines: [
+                    1 => [
+                        'orden' => 50,
+                        'id_existencia' => 10,
+                        'idProducto' => 'PRD-1',
+                        'nombreProducto' => 'Producto devuelto',
+                        'presioVenta' => 12000,
+                        'porcent_iva' => 19,
+                        'presioSinIVa' => 10084,
+                        'IVA' => 1916,
+                        'cant_real_descontada' => 1,
+                    ],
                 ]
             );
 
@@ -690,6 +747,46 @@ class DocumentosServiceTest
             if (($result['documentId'] ?? 0) !== 81 || ($result['documentoFinal']['orden'] ?? 0) !== 81) {
                 throw new \Exception('invalid devolucion payload');
             }
+            if ($repository->lockOrder !== ['warehouse', 'product', 'existence', 'line']) {
+                throw new \Exception('Inventory locks must precede document-line locks in a stable order');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCreateDevolucionRejectsUnassignedWarehouse(): void
+    {
+        echo "TEST 15: createDevolucion rejects an unassigned warehouse... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                documentLines: [
+                    1 => [
+                        'orden' => 50,
+                        'id_existencia' => 10,
+                        'idProducto' => 'PRD-1',
+                        'cant_real_descontada' => 1,
+                    ],
+                ],
+                existenceWarehouses: [10 => 99]
+            );
+
+            try {
+                $this->service(true, $repository)->createDevolucionDocument([
+                    'idDocumentoFinal' => 50,
+                    'listado' => [['id' => 1, 'cant_devuelta' => 1]],
+                ]);
+                throw new \Exception('Expected an authorization failure');
+            } catch (\RuntimeException $e) {
+                if ($e->getMessage() !== 'No tiene acceso al documento de devolución') {
+                    throw $e;
+                }
+            }
 
             echo "✓ PASSED\n";
             $this->passCount++;
@@ -701,7 +798,7 @@ class DocumentosServiceTest
 
     private function testCreateNotaDebitoDocumentReturnsDocumentoFinal(): void
     {
-        echo "TEST 15: createNotaDebitoDocument returns documentoFinal... ";
+        echo "TEST 16: createNotaDebitoDocument returns documentoFinal... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -715,6 +812,8 @@ class DocumentosServiceTest
                 ],
                 documentLines: [
                     15 => [
+                        'orden' => 33,
+                        'cant_real_descontada' => 1,
                         'idProducto' => 'PRD-2',
                         'nombreProducto' => 'Producto ND',
                         'presioVenta' => 15000,
@@ -766,7 +865,7 @@ class DocumentosServiceTest
 
     private function testCloseRemisionDocumentReturnsDocumentoFinal(): void
     {
-        echo "TEST 16: closeRemisionDocument returns documentoFinal... ";
+        echo "TEST 17: closeRemisionDocument returns documentoFinal... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -791,7 +890,7 @@ class DocumentosServiceTest
 
     private function testSendDocumentToDeliveryReturnsAffected(): void
     {
-        echo "TEST 17: sendDocumentToDelivery returns affected... ";
+        echo "TEST 18: sendDocumentToDelivery returns affected... ";
 
         try {
             $result = $this->service(true, new DocumentosRepositoryStub())->sendDocumentToDelivery(61);
@@ -810,7 +909,7 @@ class DocumentosServiceTest
 
     private function testCancelDocumentReturnsAffected(): void
     {
-        echo "TEST 18: cancelDocument returns affected... ";
+        echo "TEST 19: cancelDocument returns affected... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -822,6 +921,9 @@ class DocumentosServiceTest
                             ['id' => 8, 'estado_linea_venta' => 'X'],
                         ],
                     ], JSON_UNESCAPED_UNICODE)],
+                ],
+                documentLines: [
+                    7 => ['orden' => 63, 'id_existencia' => 10, 'idProducto' => 'PRD-7'],
                 ]
             );
 
@@ -841,7 +943,7 @@ class DocumentosServiceTest
 
     private function testConvertDocumentToQuotationReturnsDocumentoFinal(): void
     {
-        echo "TEST 19: convertDocumentToQuotation returns documentoFinal... ";
+        echo "TEST 20: convertDocumentToQuotation returns documentoFinal... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -852,6 +954,9 @@ class DocumentosServiceTest
                             ['id' => 9, 'estado_linea_venta' => 'A'],
                         ],
                     ], JSON_UNESCAPED_UNICODE)],
+                ],
+                documentLines: [
+                    9 => ['orden' => 64, 'id_existencia' => 10, 'idProducto' => 'PRD-9'],
                 ]
             );
 
@@ -859,6 +964,42 @@ class DocumentosServiceTest
 
             if (($result['documentId'] ?? 0) !== 64 || ($result['documentoFinal']['orden'] ?? 0) !== 64) {
                 throw new \Exception('invalid quotation payload');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testCancelDocumentAllowsServiceLineWithoutExistence(): void
+    {
+        echo "TEST 26: cancelDocument handles service lines without stock existence... ";
+
+        try {
+            $repository = new DocumentosRepositoryStub(
+                documentRows: [
+                    65 => ['objeto' => json_encode([
+                        'orden' => 65,
+                        'listado' => [
+                            ['id' => 10, 'estado_linea_venta' => 'A'],
+                        ],
+                    ], JSON_UNESCAPED_UNICODE)],
+                ],
+                documentLines: [
+                    10 => ['orden' => 65, 'id_existencia' => null, 'idProducto' => 'SRV-10'],
+                ]
+            );
+            $repository->productTypes['SRV-10'] = 2;
+
+            $result = $this->service(true, $repository)->cancelDocument(65);
+
+            if (($result['documentId'] ?? 0) !== 65
+                || in_array('warehouse', $repository->lockOrder, true)
+                || in_array('existence', $repository->lockOrder, true)) {
+                throw new \Exception('Service line incorrectly required an inventory warehouse');
             }
 
             echo "✓ PASSED\n";

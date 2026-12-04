@@ -17,10 +17,32 @@ class VentasServiceAuthContextStub
             ? ['success' => true, 'compact_user' => ['id' => 1, 'nombre' => 'Admin']]
             : ['success' => false];
     }
+
+    public function getUserWarehouseScopes(int $userId): array
+    {
+        return [
+            ['idEstablecimiento' => 1, 'idBodega' => 1],
+            ['idEstablecimiento' => 1, 'idBodega' => 2],
+            ['idEstablecimiento' => 1, 'idBodega' => 3],
+        ];
+    }
+
+    public function getUserSalesWarehouseScopes(int $userId): array
+    {
+        return [
+            ['idBodega' => 1],
+            ['idBodega' => 2],
+            ['idBodega' => 3],
+        ];
+    }
 }
 
 class VentasRepositoryStub extends VentasRepository
 {
+    public bool $stockUpdateSucceeds = true;
+    public int $stockUpdateCalls = 0;
+    public array $insertedLines = [];
+
     public function __construct(
         private array $documentRows = [],
         private array $objectRows = [],
@@ -52,11 +74,17 @@ class VentasRepositoryStub extends VentasRepository
     public function getCreditMovementAbonos(int $movementId): array { return $this->creditAbonos; }
     public function redistributeCreditAbono(float $amount, int $movementId, string $createdAt): array { return [['_result' => 100]]; }
     public function getProductById(string $productId): ?array { return $this->product; }
+    public function getActiveProductForUpdate(string $productId): ?array { return $this->product; }
     public function getSaleDocumentView(int $documentOrder): ?array { return $this->saleDocument; }
     public function getProductExistence(string $productId, int $warehouseId): ?array { return $this->existence; }
-    public function updateProductExistence(int $existenceId, int $quantity): bool { return true; }
+    public function lockActiveWarehouse(int $warehouseId): bool { return true; }
+    public function updateProductExistence(int $existenceId, int $quantity): bool
+    {
+        $this->stockUpdateCalls++;
+        return $this->stockUpdateSucceeds;
+    }
     public function getDocumentLine(int $documentOrder, string $productId): ?array { return null; }
-    public function insertDocumentLine(array $line): bool { return true; }
+    public function insertDocumentLine(array $line): bool { $this->insertedLines[] = $line; return true; }
     public function updateDocumentLine(int $lineId, array $line): bool { return true; }
 }
 
@@ -74,6 +102,8 @@ class VentasServiceTest
         $this->testAssignPurchaseCreditPayments();
         $this->testUpdatePurchaseCreditPayments();
         $this->testInsertSaleProduct();
+        $this->testServiceSaleDoesNotTouchStock();
+        $this->testConcurrentStockUpdateRejected();
         $this->testInvalidDocumentOrderFails();
         $this->testEmptyPaymentsFail();
         $this->testAuthFailureFails();
@@ -248,9 +278,90 @@ class VentasServiceTest
         }
     }
 
+    private function testServiceSaleDoesNotTouchStock(): void
+    {
+        echo "TEST 6: service sale preserves its line without stock updates... ";
+
+        try {
+            $repository = new VentasRepositoryStub(
+                saleDocument: ['orden' => 101, 'tipoDocumentoFinal' => 1, 'idBodegaStock' => 3],
+                product: [
+                    'id' => 'SRV-1',
+                    'nombre' => 'Servicio',
+                    'porcent_iva' => 19,
+                    'tipo_producto' => '2',
+                ]
+            );
+            $service = new VentasService(
+                new Request('POST', [], [], [], []),
+                new VentasServiceAuthContextStub(true),
+                $repository
+            );
+            $service->insertProductSale(
+                'SRV-1',
+                1,
+                101,
+                ['precio_con_iva' => 12000, 'precio_antes_de_iva' => 10084, 'valor_iva' => 1916],
+                true
+            );
+
+            if ($repository->stockUpdateCalls !== 0
+                || count($repository->insertedLines) !== 1
+                || $repository->insertedLines[0]['id_existencia'] !== null
+                || $repository->insertedLines[0]['cant_real_descontada'] !== 0) {
+                throw new \Exception('Service sale unexpectedly changed or reserved physical stock');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testConcurrentStockUpdateRejected(): void
+    {
+        echo "TEST 7: conditional stock update rejects a concurrent shortfall... ";
+
+        try {
+            $repository = new VentasRepositoryStub(
+                saleDocument: ['orden' => 100, 'tipoDocumentoFinal' => 1, 'idBodegaStock' => 3],
+                product: ['id' => 'PRD-1', 'nombre' => 'Producto prueba', 'porcent_iva' => 19],
+                existence: ['id' => 44, 'cant_actual' => 50]
+            );
+            $repository->stockUpdateSucceeds = false;
+            $service = new VentasService(
+                new Request('POST', [], [], [], []),
+                new VentasServiceAuthContextStub(true),
+                $repository
+            );
+            $service->insertProductSale(
+                'PRD-1',
+                2,
+                100,
+                ['precio_con_iva' => 12000, 'precio_antes_de_iva' => 10084, 'valor_iva' => 1916],
+                true
+            );
+            throw new \Exception('Expected concurrent stock shortfall to be rejected');
+        } catch (\RuntimeException $exception) {
+            if ($exception->getMessage() !== 'Existencias insuficientes para la venta') {
+                echo "✗ FAILED: {$exception->getMessage()}\n";
+                $this->failCount++;
+                return;
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $exception) {
+            echo "✗ FAILED: {$exception->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
     private function testInvalidDocumentOrderFails(): void
     {
-        echo "TEST 6: invalid document order is rejected... ";
+        echo "TEST 8: invalid document order is rejected... ";
 
         try {
             $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(true), new VentasRepositoryStub());
@@ -270,7 +381,7 @@ class VentasServiceTest
 
     private function testEmptyPaymentsFail(): void
     {
-        echo "TEST 7: empty payments are rejected... ";
+        echo "TEST 9: empty payments are rejected... ";
 
         try {
             $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(true), new VentasRepositoryStub());
@@ -290,7 +401,7 @@ class VentasServiceTest
 
     private function testAuthFailureFails(): void
     {
-        echo "TEST 8: authentication is required... ";
+        echo "TEST 10: authentication is required... ";
 
         try {
             $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(false), new VentasRepositoryStub());

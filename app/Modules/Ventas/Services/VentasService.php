@@ -217,28 +217,38 @@ class VentasService
         $repository->beginTransaction();
 
         try {
-            $product = $repository->getProductById($productId);
-            if ($product === null) {
-                throw new \RuntimeException('El producto enviado no existe!!!', 404);
-            }
-
             $document = $repository->getSaleDocumentView($documentOrder);
             if ($document === null) {
                 throw new \RuntimeException('El documento enviado no existe!!!', 404);
             }
 
             $warehouseId = (int) ($document['idBodegaStock'] ?? 0);
-            $existence = $repository->getProductExistence($productId, $warehouseId);
-            if ($existence === null) {
+            $this->assertAuthorizedWarehouse($userId, $warehouseId);
+            if (!$repository->lockActiveWarehouse($warehouseId)) {
+                throw new \RuntimeException('La bodega del documento no existe o no esta activa', 404);
+            }
+
+            $product = $repository->getActiveProductForUpdate($productId);
+            if ($product === null) {
+                throw new \RuntimeException('El producto enviado no existe o esta inactivo', 404);
+            }
+
+            $isPhysicalProduct = (string) ($product['tipo_producto'] ?? '') !== '2';
+            $existence = $isPhysicalProduct
+                ? $repository->getProductExistence($productId, $warehouseId)
+                : null;
+            if ($isPhysicalProduct && $existence === null) {
                 throw new \RuntimeException('El Producto enviado no posee existencia en la bodega seleccionada!!!', 404);
             }
 
             $currentStock = (int) ($existence['cant_actual'] ?? 0);
-            if ($validateExistence && $quantity > $currentStock) {
+            if ($isPhysicalProduct && $validateExistence && $quantity > $currentStock) {
                 throw new \RuntimeException('la cantidad a ingresar es superios a la existencia del producto en la bodega seleccionada', 422);
             }
 
-            $repository->updateProductExistence((int) $existence['id'], $quantity);
+            if ($isPhysicalProduct && !$repository->updateProductExistence((int) $existence['id'], $quantity)) {
+                throw new \RuntimeException('Existencias insuficientes para la venta', 422);
+            }
 
             $linePayload = [
                 'orden' => (int) $document['orden'],
@@ -253,8 +263,8 @@ class VentasService
                 'cantidadVendida' => $quantity,
                 'valorTotal' => (float) ($price['precio_con_iva'] ?? 0) * $quantity,
                 'usuario' => $userId,
-                'cant_real_descontada' => $quantity,
-                'id_existencia' => (int) $existence['id'],
+                'cant_real_descontada' => $isPhysicalProduct ? $quantity : 0,
+                'id_existencia' => $existence['id'] ?? null,
             ];
 
             $line = $repository->getDocumentLine($documentOrder, $productId);
@@ -288,6 +298,24 @@ class VentasService
         if (!($authResult['success'] ?? false)) {
             throw new \RuntimeException('Usuario no autenticado', 401);
         }
+    }
+
+    private function assertAuthorizedWarehouse(
+        int $userId,
+        int $warehouseId
+    ): void
+    {
+        if ($userId <= 0 || $warehouseId <= 0) {
+            throw new \RuntimeException('No tiene acceso a la bodega del documento', 403);
+        }
+
+        foreach ($this->authContext->getUserSalesWarehouseScopes($userId) as $scope) {
+            if ((int) ($scope['idBodega'] ?? 0) === $warehouseId) {
+                return;
+            }
+        }
+
+        throw new \RuntimeException('No tiene acceso a la bodega del documento', 403);
     }
 
     public function assignCreditInstallmentPayment(int $documentOrder, array $payments): array

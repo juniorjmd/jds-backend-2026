@@ -154,15 +154,7 @@ class DocumentosRepository extends BaseRepository
 
     public function cancelDocumentByUser(int $userId, int $documentId): array
     {
-        $document = $this->fetchOne(
-            'SELECT orden FROM documentos WHERE usuario = :usuario AND orden = :documento LIMIT 1',
-            [
-                'usuario' => $userId,
-                'documento' => $documentId,
-            ]
-        );
-
-        if ($document === null) {
+        if (!$this->userOwnsDocument($userId, $documentId)) {
             return [[
                 '_result' => -1,
                 'msg' => 'Documento no existe o no pertenece al usuario',
@@ -215,6 +207,17 @@ class DocumentosRepository extends BaseRepository
         ]);
     }
 
+    public function userOwnsDocument(int $userId, int $documentId): bool
+    {
+        return $this->fetchOne(
+            'SELECT orden FROM documentos WHERE usuario = :usuario AND orden = :documento LIMIT 1',
+            [
+                'usuario' => $userId,
+                'documento' => $documentId,
+            ]
+        ) !== null;
+    }
+
     public function returnProductFromQuotationLine(int $lineId): array
     {
         return $this->callProcedure('CALL sp_devolver_producto_cotizacion(:_id_linea_devolucion)', [
@@ -256,6 +259,74 @@ class DocumentosRepository extends BaseRepository
         return $this->fetchOne('SELECT * FROM documentos_listado_productos WHERE id = :linea LIMIT 1', [
             'linea' => $lineId,
         ]);
+    }
+
+    public function getProductType(string $productId): ?int
+    {
+        $row = $this->fetchOne(
+            'SELECT tipo_producto FROM inv_mst_producto WHERE id = :producto LIMIT 1',
+            ['producto' => $productId]
+        );
+
+        return $row === null ? null : (int) ($row['tipo_producto'] ?? 0);
+    }
+
+    public function getProductTypeForUpdate(string $productId): ?int
+    {
+        $row = $this->fetchOne(
+            'SELECT tipo_producto FROM inv_mst_producto WHERE id = :producto LIMIT 1 FOR UPDATE',
+            ['producto' => $productId]
+        );
+
+        return $row === null ? null : (int) ($row['tipo_producto'] ?? 0);
+    }
+
+    public function getDocumentLineForUpdate(int $lineId): ?array
+    {
+        return $this->fetchOne(
+            'SELECT * FROM documentos_listado_productos WHERE id = :linea LIMIT 1 FOR UPDATE',
+            ['linea' => $lineId]
+        );
+    }
+
+    public function lockProductForUpdate(string $productId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_mst_producto WHERE id = :producto LIMIT 1 FOR UPDATE',
+            ['producto' => $productId]
+        ) !== null;
+    }
+
+    public function lockExistenceForUpdate(int $existenceId, string $productId, int $warehouseId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_mst_producto_existencias
+             WHERE id = :existencia AND id_producto = :producto AND id_bodega = :bodega
+             LIMIT 1 FOR UPDATE',
+            [
+                'existencia' => $existenceId,
+                'producto' => $productId,
+                'bodega' => $warehouseId,
+            ]
+        ) !== null;
+    }
+
+    public function getWarehouseIdForExistence(int $existenceId): ?int
+    {
+        $row = $this->fetchOne(
+            'SELECT id_bodega FROM inv_mst_producto_existencias WHERE id = :existencia LIMIT 1',
+            ['existencia' => $existenceId]
+        );
+
+        return $row === null ? null : (int) ($row['id_bodega'] ?? 0);
+    }
+
+    public function lockActiveWarehouse(int $warehouseId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_bodegas WHERE id = :bodega AND estado = 1 LIMIT 1 FOR UPDATE',
+            ['bodega' => $warehouseId]
+        ) !== null;
     }
 
     public function insertDocumentLine(array $line): int

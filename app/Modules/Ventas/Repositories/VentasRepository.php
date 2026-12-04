@@ -279,19 +279,41 @@ class VentasRepository extends BaseRepository
         );
     }
 
+    public function lockActiveWarehouse(int $warehouseId): bool
+    {
+        return $this->fetchOne(
+            'SELECT id FROM inv_bodegas WHERE id = :bodega AND estado = 1 LIMIT 1 FOR UPDATE',
+            ['bodega' => $warehouseId]
+        ) !== null;
+    }
+
+    public function getActiveProductForUpdate(string $productId): ?array
+    {
+        return $this->fetchOne(
+            'SELECT id, nombre, tipo_producto, porcent_iva
+             FROM inv_mst_producto
+             WHERE id = :producto AND estado = 1
+             LIMIT 1 FOR UPDATE',
+            ['producto' => trim($productId)]
+        );
+    }
+
     public function updateProductExistence(int $existenceId, int $quantity): bool
     {
-        return $this->execute(
+        $statement = $this->prepare(
             'UPDATE inv_mst_producto_existencias
              SET cant_actual = (cant_actual - :cantidadDescontada),
                  ventas = (ventas + :cantidadVendida)
-             WHERE id = :existencia',
-            [
-                'cantidadDescontada' => $quantity,
-                'cantidadVendida' => $quantity,
-                'existencia' => $existenceId,
-            ]
+             WHERE id = :existencia AND cant_actual >= :cantidadMinima'
         );
+        $statement->execute([
+            'cantidadDescontada' => $quantity,
+            'cantidadVendida' => $quantity,
+            'existencia' => $existenceId,
+            'cantidadMinima' => $quantity,
+        ]);
+
+        return $statement->rowCount() === 1;
     }
 
     public function getDocumentLine(int $documentOrder, string $productId): ?array

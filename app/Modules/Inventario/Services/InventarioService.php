@@ -87,42 +87,53 @@ class InventarioService
             throw new \Exception('Error al obtener las bodegas asignadas !!! ');
         }
 
-        $existence = $this->repository->getProductExistenceRow($productId, $warehouseId);
-        if ($existence === null) {
-            throw new \Exception('Error no hay existencias del producto enviado !!! ');
-        }
-
-        $currentStock = (float) ($existence['cant_actual'] ?? 0);
-        if ($quantity > $currentStock) {
-            throw new \Exception('Error la cantidad es superior a la existencias del producto enviado !!! ');
-        }
-
-        $tipoDocumento = (int) ($document['tipoDocumentoFinal'] ?? $document['tipoDocumento'] ?? 0);
-        $idDocumentoFinal = (string) ($product['idCategoria'] ?? '');
-        $linePayload = [
-            'orden' => (int) ($document['orden'] ?? 0),
-            'tipoDocumento' => $tipoDocumento,
-            'idDocumento' => (int) ($document['orden'] ?? 0),
-            'idDocumentoFinal' => $idDocumentoFinal,
-            'idProducto' => $productId,
-            'nombreProducto' => (string) ($product['nombre'] ?? ''),
-            'presioVenta' => $priceWithVat,
-            'porcent_iva' => $vatPercent,
-            'presioSinIVa' => $priceWithoutVat,
-            'IVA' => $vatValue,
-            'cantidadVendida' => $quantity,
-            'descuento' => $discount,
-            'valorTotal' => ($priceWithVat - $discount) * $quantity,
-            'usuario' => $userId,
-            'cant_real_descontada' => $quantity,
-            'id_stock_move_odoo' => 0,
-            'id_existencia' => (int) ($existence['id'] ?? 0),
-        ];
-
         $this->repository->beginTransactionInternal();
-
         try {
-            $this->repository->decreaseProductExistence((int) $existence['id'], $quantity);
+            if (!$this->repository->lockActiveWarehouse($warehouseId)) {
+                throw new \Exception('La bodega asignada no existe o no esta activa');
+            }
+
+            if (!$this->repository->lockActiveProduct($productId)) {
+                throw new \Exception('El producto enviado no existe o esta inactivo');
+            }
+            $product = $this->repository->getProductRowById($productId) ?? $product;
+            $isPhysicalProduct = (string) ($product['tipo_producto'] ?? '') !== '2';
+            $existence = $isPhysicalProduct
+                ? $this->repository->getProductExistenceRow($productId, $warehouseId)
+                : null;
+            if ($isPhysicalProduct && $existence === null) {
+                throw new \Exception('Error no hay existencias del producto enviado !!! ');
+            }
+
+            if ($isPhysicalProduct && $quantity > (float) ($existence['cant_actual'] ?? 0)) {
+                throw new \Exception('Error la cantidad es superior a la existencias del producto enviado !!! ');
+            }
+
+            $tipoDocumento = (int) ($document['tipoDocumentoFinal'] ?? $document['tipoDocumento'] ?? 0);
+            $idDocumentoFinal = (string) ($product['idCategoria'] ?? '');
+            $linePayload = [
+                'orden' => (int) ($document['orden'] ?? 0),
+                'tipoDocumento' => $tipoDocumento,
+                'idDocumento' => (int) ($document['orden'] ?? 0),
+                'idDocumentoFinal' => $idDocumentoFinal,
+                'idProducto' => $productId,
+                'nombreProducto' => (string) ($product['nombre'] ?? ''),
+                'presioVenta' => $priceWithVat,
+                'porcent_iva' => $vatPercent,
+                'presioSinIVa' => $priceWithoutVat,
+                'IVA' => $vatValue,
+                'cantidadVendida' => $quantity,
+                'descuento' => $discount,
+                'valorTotal' => ($priceWithVat - $discount) * $quantity,
+                'usuario' => $userId,
+                'cant_real_descontada' => $isPhysicalProduct ? $quantity : 0,
+                'id_stock_move_odoo' => 0,
+                'id_existencia' => $existence['id'] ?? null,
+            ];
+
+            if ($isPhysicalProduct && !$this->repository->decreaseProductExistence((int) $existence['id'], $quantity)) {
+                throw new \Exception('Existencias insuficientes para el producto enviado');
+            }
 
             $line = $this->repository->getDocumentLineByProduct((int) $document['orden'], $productId);
             if ($line === null) {
@@ -175,8 +186,6 @@ class InventarioService
 
     public function recordLegacyStockMoveDevolucion(array $payload): array
     {
-        $this->resolveAuthenticatedUser();
-
         $lineId = (int) ($payload['_cod_linea'] ?? 0);
         $quantity = (float) ($payload['_cantidad'] ?? 0);
 
@@ -188,13 +197,7 @@ class InventarioService
             throw new \Exception('Error en el codigo del producto a facturar !!!');
         }
 
-        $result = $this->repository->returnProductSaleLine($lineId);
-        $firstRow = $result[0] ?? [];
-        $status = (int) ($firstRow['_result'] ?? 0);
-
-        if ($status !== 100) {
-            throw new \Exception((string) ($firstRow['msg'] ?? 'Error al devolver el producto'));
-        }
+        [$firstRow, $status] = $this->returnAuthorizedSaleLine($lineId);
 
         return [
             'error' => 'ok',
@@ -213,37 +216,431 @@ class InventarioService
         int $targetWarehouseId,
         string $productId,
         float $quantity,
-        int $userId = 0
+        int $userId = 0,
+        array $items = []
     ): array {
         $this->resolveAuthenticatedUser();
+        throw new \Exception('El traslado inmediato fue deshabilitado. Utilice el ciclo de borrador, despacho y recepcion.');
+    }
 
-        if ($sourceWarehouseId <= 0 || $targetWarehouseId <= 0 || trim($productId) === '' || $quantity <= 0) {
-            throw new \Exception('Todos los datos son necesarios para realizar la operacion');
+    public function createWarehouseTransferDraft(array $payload): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_crear');
+        $userId = (int) ($user['id'] ?? 0);
+        $sourceId = (int) ($payload['id_bodega_origen'] ?? 0);
+        $targetId = (int) ($payload['id_bodega_destino'] ?? 0);
+        $requestId = trim((string) ($payload['request_id'] ?? ''));
+        $description = trim((string) ($payload['descripcion'] ?? ''));
+        $items = $payload['items'] ?? [];
+
+        if ($userId <= 0 || $sourceId <= 0 || $targetId <= 0 || $sourceId === $targetId) {
+            throw new \Exception('Seleccione bodegas de origen y destino diferentes');
+        }
+        if (!preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i', $requestId)) {
+            throw new \Exception('El identificador de solicitud no es valido');
+        }
+        if ($description === '' || !is_array($items) || $items === []) {
+            throw new \Exception('El motivo y al menos un producto son obligatorios');
+        }
+        $this->assertAuthorizedWarehousePair($userId, $sourceId, $targetId);
+
+        $normalizedItems = [];
+        $seenProducts = [];
+        foreach ($items as $item) {
+            $productId = trim((string) ($item['idProducto'] ?? $item['id_producto'] ?? ''));
+            $quantity = (float) ($item['cantidad'] ?? 0);
+            if ($productId === '' || !$this->isValidTransferQuantity($quantity) || isset($seenProducts[$productId])) {
+                throw new \Exception('Los productos deben ser unicos y tener cantidades mayores que cero');
+            }
+            $product = $this->repository->getProductRowById($productId);
+            if (!$this->repository->isActiveProduct($productId)
+                || (string) ($product['tipo_producto'] ?? '') === '2') {
+                throw new \Exception('El producto ' . $productId . ' no existe o esta inactivo');
+            }
+            $seenProducts[$productId] = true;
+            $normalizedItems[] = ['idProducto' => $productId, 'cantidad' => $quantity];
         }
 
-        $response = $this->repository->transferBetweenWarehouses(
-            sourceWarehouseId: $sourceWarehouseId,
-            targetWarehouseId: $targetWarehouseId,
-            quantity: $quantity,
-            userId: $userId
-        );
-
-        $transfer = $this->decodeJsonField($response[0]['obj'] ?? null);
-        if (($transfer['estado'] ?? 'ok') !== 'ok') {
-            throw new \Exception((string) ($transfer['estado'] ?? 'Error al trasladar producto'));
+        $existing = $this->repository->getTransferByRequestId($requestId);
+        if ($existing !== null) {
+            $this->assertTransferWarehousePairAccessible($userId, $existing);
+            $this->assertTransferRequestMatches($existing, $sourceId, $targetId, $description, trim((string) ($payload['observaciones'] ?? '')), $normalizedItems);
+            return $this->buildTransferResponse($existing);
         }
 
-        return [
-            'message' => 'Traslado entre bodegas registrado correctamente',
-            'transfer' => $transfer + [
-                'sourceWarehouseId' => $sourceWarehouseId,
-                'targetWarehouseId' => $targetWarehouseId,
-                'productId' => $productId,
-                'quantity' => $quantity,
-                'userId' => $userId,
-                'status' => 'OK',
-            ],
-        ];
+        $this->repository->beginTransactionInternal();
+        try {
+            $this->assertActiveWarehouses($sourceId, $targetId, true);
+            $transferId = $this->repository->insertTransfer([
+                'numero' => 'TMP-' . substr(str_replace('-', '', $requestId), 0, 28),
+                'origen' => $sourceId,
+                'destino' => $targetId,
+                'descripcion' => $description,
+                'observaciones' => trim((string) ($payload['observaciones'] ?? '')),
+                'estado' => 'BORRADOR',
+                'requestId' => $requestId,
+                'usuario' => $userId,
+            ]);
+            $number = 'TR-' . date('Ymd') . '-' . str_pad((string) $transferId, 8, '0', STR_PAD_LEFT);
+            $this->repository->setTransferNumber($transferId, $number);
+            $this->repository->insertTransferDetails($transferId, $normalizedItems);
+            $this->repository->recordTransferState($transferId, null, 'BORRADOR', $userId);
+            $this->repository->commitInternal();
+        } catch (\Throwable $e) {
+            $this->repository->rollBackInternal();
+            $existing = $this->repository->getTransferByRequestId($requestId);
+            if ($existing !== null) {
+                $this->assertTransferWarehousePairAccessible($userId, $existing);
+                $this->assertTransferRequestMatches($existing, $sourceId, $targetId, $description, trim((string) ($payload['observaciones'] ?? '')), $normalizedItems);
+                return $this->buildTransferResponse($existing);
+            }
+            throw $e;
+        }
+
+        $transfer = $this->repository->getTransfer($transferId);
+        if ($transfer === null) {
+            throw new \Exception('No fue posible recuperar el borrador guardado');
+        }
+        return $this->buildTransferResponse($transfer);
+    }
+
+    public function updateWarehouseTransferDraft(int $transferId, array $payload): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_editar');
+        $userId = (int) ($user['id'] ?? 0);
+        $description = trim((string) ($payload['descripcion'] ?? ''));
+        $items = $payload['items'] ?? [];
+        if ($transferId <= 0 || $description === '' || !is_array($items) || $items === []) {
+            throw new \Exception('El motivo y al menos un producto son obligatorios');
+        }
+
+        $normalizedItems = [];
+        $seenProducts = [];
+        foreach ($items as $item) {
+            $productId = trim((string) ($item['idProducto'] ?? $item['id_producto'] ?? ''));
+            $quantity = (float) ($item['cantidad'] ?? 0);
+            if ($productId === '' || !$this->isValidTransferQuantity($quantity) || isset($seenProducts[$productId])) {
+                throw new \Exception('Los productos deben ser unicos y tener cantidades mayores que cero');
+            }
+            $product = $this->repository->getProductRowById($productId);
+            if (!$this->repository->isActiveProduct($productId)
+                || (string) ($product['tipo_producto'] ?? '') === '2') {
+                throw new \Exception('El producto ' . $productId . ' no existe o esta inactivo');
+            }
+            $seenProducts[$productId] = true;
+            $normalizedItems[] = ['idProducto' => $productId, 'cantidad' => $quantity];
+        }
+
+        $this->repository->beginTransactionInternal();
+        try {
+            $transfer = $this->repository->getTransfer($transferId, true);
+            if ($transfer === null) {
+                throw new \Exception('Traslado no encontrado o no autorizado');
+            }
+            $sourceId = (int) $transfer['id_bodega_origen'];
+            $targetId = (int) $transfer['id_bodega_destino'];
+            $this->assertAuthorizedWarehousePair($userId, $sourceId, $targetId);
+            if ($transfer['estado'] !== 'BORRADOR') {
+                throw new \Exception('Solo se pueden editar traslados en borrador');
+            }
+            $this->assertActiveWarehouses($sourceId, $targetId, true);
+            $this->repository->updateDraftTransfer(
+                $transferId,
+                $description,
+                trim((string) ($payload['observaciones'] ?? ''))
+            );
+            $this->repository->insertTransferDetails($transferId, $normalizedItems);
+            $this->repository->commitInternal();
+        } catch (\Throwable $e) {
+            $this->repository->rollBackInternal();
+            throw $e;
+        }
+
+        $transfer = $this->repository->getTransfer($transferId);
+        if ($transfer === null) {
+            throw new \Exception('No fue posible recuperar el borrador actualizado');
+        }
+        return $this->buildTransferResponse($transfer);
+    }
+
+    public function dispatchWarehouseTransfer(int $transferId, array $payload = []): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_despachar');
+        $userId = (int) ($user['id'] ?? 0);
+        if ($transferId <= 0 || $userId <= 0) {
+            throw new \Exception('El traslado o el usuario no son validos');
+        }
+
+        $this->repository->beginTransactionInternal();
+        try {
+            $transfer = $this->repository->getTransfer($transferId, true);
+            if ($transfer === null) {
+                throw new \Exception('Traslado no encontrado o no autorizado');
+            }
+            $sourceId = (int) $transfer['id_bodega_origen'];
+            $targetId = (int) $transfer['id_bodega_destino'];
+            $this->assertAuthorizedWarehouse($userId, $sourceId);
+            if ($transfer['estado'] === 'EN_TRANSITO') {
+                $this->repository->commitInternal();
+                return $this->buildTransferResponse($transfer);
+            }
+            if ($transfer['estado'] !== 'BORRADOR') {
+                throw new \Exception('Solo se pueden despachar traslados en borrador');
+            }
+
+            if ($payload !== []) {
+                $description = trim((string) ($payload['descripcion'] ?? $transfer['descripcion']));
+                $itemsToSave = $payload['items'] ?? [];
+                if ($description === '' || !is_array($itemsToSave) || $itemsToSave === []) {
+                    throw new \Exception('El motivo y al menos un producto son obligatorios');
+                }
+                $normalizedItems = [];
+                $seenProducts = [];
+                foreach ($itemsToSave as $item) {
+                    $productId = trim((string) ($item['idProducto'] ?? $item['id_producto'] ?? ''));
+                    $quantity = (float) ($item['cantidad'] ?? 0);
+                    if ($productId === '' || !$this->isValidTransferQuantity($quantity) || isset($seenProducts[$productId])) {
+                        throw new \Exception('Los productos deben ser unicos y tener cantidades validas');
+                    }
+                    if (!$this->repository->lockActiveProduct($productId)
+                        || (string) ($this->repository->getProductRowById($productId)['tipo_producto'] ?? '') === '2') {
+                        throw new \Exception('El producto ' . $productId . ' no existe o esta inactivo');
+                    }
+                    $seenProducts[$productId] = true;
+                    $normalizedItems[] = ['idProducto' => $productId, 'cantidad' => $quantity];
+                }
+                $this->repository->updateDraftTransfer(
+                    $transferId,
+                    $description,
+                    trim((string) ($payload['observaciones'] ?? ''))
+                );
+                $this->repository->insertTransferDetails($transferId, $normalizedItems);
+            }
+
+            $this->assertActiveWarehouses($sourceId, $targetId, true);
+            $items = $this->repository->getTransferDetails($transferId);
+            if ($items === []) {
+                throw new \Exception('El traslado no contiene productos');
+            }
+            foreach ($items as $item) {
+                $productId = (string) $item['idProducto'];
+                $quantity = (float) $item['cantidad'];
+                if (!$this->repository->lockActiveProduct($productId)
+                    || (string) ($this->repository->getProductRowById($productId)['tipo_producto'] ?? '') === '2') {
+                    throw new \Exception('El producto ' . $productId . ' no existe o esta inactivo');
+                }
+                $stock = $this->repository->lockProductExistence($productId, $sourceId);
+                if ($stock === null || (float) $stock['cant_actual'] < $quantity) {
+                    throw new \Exception('Existencias insuficientes para el producto ' . $productId);
+                }
+                if (!$this->repository->dispatchTransferStock($productId, $sourceId, $quantity, $userId)) {
+                    throw new \Exception('No fue posible despachar el producto ' . $productId);
+                }
+            }
+            $this->repository->updateTransferState($transferId, 'EN_TRANSITO', 'usuario_despacho', $userId);
+            $this->repository->recordTransferState(
+                $transferId,
+                'BORRADOR',
+                'EN_TRANSITO',
+                $userId,
+                trim((string) ($payload['observaciones'] ?? ''))
+            );
+            $this->repository->commitInternal();
+        } catch (\Throwable $e) {
+            $this->repository->rollBackInternal();
+            throw $e;
+        }
+
+        $transfer = $this->repository->getTransfer($transferId);
+        if ($transfer === null) {
+            throw new \Exception('No fue posible recuperar el traslado despachado');
+        }
+        return $this->buildTransferResponse($transfer);
+    }
+
+    public function receiveWarehouseTransfer(int $transferId, string $observations = ''): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_recibir');
+        $userId = (int) ($user['id'] ?? 0);
+        if ($transferId <= 0 || $userId <= 0) {
+            throw new \Exception('El traslado o el usuario no son validos');
+        }
+
+        $this->repository->beginTransactionInternal();
+        try {
+            $transfer = $this->repository->getTransfer($transferId, true);
+            if ($transfer === null) {
+                throw new \Exception('Traslado no encontrado o no autorizado');
+            }
+            $sourceId = (int) $transfer['id_bodega_origen'];
+            $targetId = (int) $transfer['id_bodega_destino'];
+            $this->assertAuthorizedWarehouse($userId, $targetId);
+            if ($transfer['estado'] === 'RECIBIDO') {
+                $this->repository->commitInternal();
+                return $this->buildTransferResponse($transfer);
+            }
+            if ($transfer['estado'] !== 'EN_TRANSITO') {
+                throw new \Exception('Solo se pueden recibir traslados en transito');
+            }
+
+            $this->assertActiveWarehouses($sourceId, $targetId, true);
+            $items = $this->repository->getTransferDetails($transferId);
+            foreach ($items as $item) {
+                $productId = (string) $item['idProducto'];
+                $quantity = (float) $item['cantidad'];
+                if (!$this->repository->lockActiveProduct($productId)
+                    || (string) ($this->repository->getProductRowById($productId)['tipo_producto'] ?? '') === '2') {
+                    throw new \Exception('El producto ' . $productId . ' no existe o esta inactivo');
+                }
+                $stock = $this->repository->lockProductExistence($productId, $targetId);
+                if ($stock === null) {
+                    $this->repository->ensureProductExistence($productId, $targetId);
+                    $stock = $this->repository->lockProductExistence($productId, $targetId);
+                }
+                if ($stock === null || !$this->repository->receiveTransferStock($productId, $targetId, $quantity, $userId)) {
+                    throw new \Exception('No fue posible recibir el producto ' . $productId);
+                }
+            }
+            $this->repository->updateTransferState($transferId, 'RECIBIDO', 'usuario_recepcion', $userId);
+            $this->repository->recordTransferState(
+                $transferId,
+                'EN_TRANSITO',
+                'RECIBIDO',
+                $userId,
+                trim($observations)
+            );
+            $this->repository->commitInternal();
+        } catch (\Throwable $e) {
+            $this->repository->rollBackInternal();
+            throw $e;
+        }
+
+        $transfer = $this->repository->getTransfer($transferId);
+        if ($transfer === null) {
+            throw new \Exception('No fue posible recuperar el traslado recibido');
+        }
+        return $this->buildTransferResponse($transfer);
+    }
+
+    public function cancelWarehouseTransfer(int $transferId, string $observations = ''): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_cancelar');
+        $userId = (int) ($user['id'] ?? 0);
+        $this->repository->beginTransactionInternal();
+        try {
+            $transfer = $this->repository->getTransfer($transferId, true);
+            if ($transfer === null) {
+                throw new \Exception('Traslado no encontrado o no autorizado');
+            }
+            $sourceId = (int) $transfer['id_bodega_origen'];
+            $targetId = (int) $transfer['id_bodega_destino'];
+            $this->assertAuthorizedWarehousePair($userId, $sourceId, $targetId);
+            if ($transfer['estado'] !== 'BORRADOR') {
+                throw new \Exception('Solo se pueden cancelar traslados existentes en borrador');
+            }
+            $this->assertActiveWarehouses($sourceId, $targetId, true);
+            $this->repository->updateDraftTransferState($transferId, 'CANCELADO');
+            $this->repository->recordTransferState($transferId, 'BORRADOR', 'CANCELADO', $userId, trim($observations));
+            $this->repository->commitInternal();
+        } catch (\Throwable $e) {
+            $this->repository->rollBackInternal();
+            throw $e;
+        }
+        $transfer = $this->repository->getTransfer($transferId);
+        if ($transfer === null) {
+            throw new \Exception('No fue posible recuperar el traslado cancelado');
+        }
+        return $this->buildTransferResponse($transfer);
+    }
+
+    public function listWarehouseTransfers(array $filters = []): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_consultar');
+        $scopes = $this->getAuthorizedWarehouseScopes((int) ($user['id'] ?? 0));
+        $transfers = $this->repository->listTransfers($filters, $scopes);
+        return ['transfers' => $transfers, 'count' => count($transfers)];
+    }
+
+    public function getWarehouseTransfer(int $transferId): array
+    {
+        $user = $this->resolveAuthenticatedUserForResource('inventario_traslados_consultar');
+        $transfer = $this->repository->getTransfer($transferId);
+        if ($transfer === null) {
+            throw new \Exception('Traslado no encontrado o no autorizado');
+        }
+        $this->assertTransferWarehouseAtLeastOneAccessible((int) ($user['id'] ?? 0), $transfer);
+        return $this->buildTransferResponse($transfer);
+    }
+
+    private function assertActiveWarehouses(int $sourceId, int $targetId, bool $lock = false): void
+    {
+        if ($sourceId <= 0 || $targetId <= 0 || $sourceId === $targetId) {
+            throw new \Exception('Seleccione bodegas de origen y destino diferentes');
+        }
+
+        if ($lock) {
+            $warehouseIds = [$sourceId, $targetId];
+            sort($warehouseIds, SORT_NUMERIC);
+            foreach ($warehouseIds as $warehouseId) {
+                if (!$this->repository->lockActiveWarehouse($warehouseId)) {
+                    throw new \Exception('La bodega de origen o destino no existe o no esta activa');
+                }
+            }
+            return;
+        }
+
+        $warehouses = $this->decodeJsonRows($this->repository->getWarehouses());
+        $activeIds = array_map(static fn (array $warehouse): int => (int) ($warehouse['id'] ?? 0), $warehouses);
+        if (!in_array($sourceId, $activeIds, true) || !in_array($targetId, $activeIds, true)) {
+            throw new \Exception('La bodega de origen o destino no existe o no esta activa');
+        }
+    }
+
+    private function isValidTransferQuantity(float $quantity): bool
+    {
+        return is_finite($quantity)
+            && $quantity > 0
+            && $quantity <= 99999999.99
+            && abs(($quantity * 100) - round($quantity * 100)) < 0.000001;
+    }
+
+    private function buildTransferResponse(array $transfer): array
+    {
+        $transferId = (int) ($transfer['id'] ?? 0);
+        $transfer['productos'] = $this->repository->getTransferDetails($transferId);
+        $transfer['historial'] = $this->repository->getTransferHistory($transferId);
+        return ['transfer' => $transfer];
+    }
+
+    private function assertTransferRequestMatches(
+        array $existing,
+        int $sourceId,
+        int $targetId,
+        string $description,
+        string $observations,
+        array $items
+    ): void {
+        if ((int) $existing['id_bodega_origen'] !== $sourceId
+            || (int) $existing['id_bodega_destino'] !== $targetId
+            || (string) $existing['descripcion'] !== $description
+            || (string) ($existing['observaciones'] ?? '') !== $observations) {
+            throw new \Exception('El identificador de solicitud ya fue utilizado con datos diferentes');
+        }
+
+        $storedItems = $this->repository->getTransferDetails((int) $existing['id']);
+        $stored = [];
+        foreach ($storedItems as $item) {
+            $stored[(string) $item['idProducto']] = (float) $item['cantidad'];
+        }
+        $submitted = [];
+        foreach ($items as $item) {
+            $submitted[(string) $item['idProducto']] = (float) $item['cantidad'];
+        }
+        ksort($stored);
+        ksort($submitted);
+        if ($stored !== $submitted) {
+            throw new \Exception('El identificador de solicitud ya fue utilizado con productos diferentes');
+        }
     }
 
     public function getCategories(): array
@@ -260,8 +657,21 @@ class InventarioService
 
     public function cancelPrechart(int $ingressId, int $warehouseId = 0): array
     {
-        $usuario = $this->resolveAuthenticatedUser();
-        $this->repository->clearPrechartRows((int) ($usuario['id'] ?? 0), $warehouseId);
+        $usuario = $this->resolveAuthenticatedUserForResource('inventario_conteo_editar');
+        if ($warehouseId > 0) {
+            $this->assertAuthorizedWarehouse((int) ($usuario['id'] ?? 0), $warehouseId);
+            $this->repository->beginTransactionInternal();
+            try {
+                if (!$this->repository->lockActiveWarehouse($warehouseId)) {
+                    throw new \Exception('La bodega no existe o no esta activa');
+                }
+                $this->repository->clearPrechartRows((int) ($usuario['id'] ?? 0), $warehouseId);
+                $this->repository->commitInternal();
+            } catch (\Throwable $e) {
+                $this->repository->rollBackInternal();
+                throw $e;
+            }
+        }
 
         return [
             'message' => 'Precargue cancelado correctamente',
@@ -277,17 +687,25 @@ class InventarioService
 
     public function savePrechart(array $items, int $ingressId, array $ingressPayload = []): array
     {
-        $usuario = $this->resolveAuthenticatedUser();
+        $usuario = $this->resolveAuthenticatedUserForResource('inventario_conteo_editar');
         $userId = (int) ($usuario['id'] ?? 0);
 
         if ($ingressPayload !== []) {
             $items = [[
                 'id' => 1,
-                'idProducto' => $ingressPayload['idProducto'] ?? $ingressPayload['id_producto'] ?? null,
+                'idProducto' => $ingressPayload['idProducto']
+                    ?? $ingressPayload['id_producto']
+                    ?? $ingressPayload['cod_producto']
+                    ?? null,
                 'cantidad' => $ingressPayload['cantidad'] ?? 0,
-                'bodega' => $ingressPayload['bodega']['id'] ?? null,
-                'nombreBodega' => $ingressPayload['bodega']['nombre'] ?? '',
+                'bodega' => is_array($ingressPayload['bodega'] ?? null)
+                    ? (int) ($ingressPayload['bodega']['id'] ?? 0)
+                    : ($ingressPayload['bodega'] ?? $ingressPayload['idBodega'] ?? 0),
+                'nombreBodega' => is_array($ingressPayload['bodega'] ?? null)
+                    ? (string) ($ingressPayload['bodega']['nombre'] ?? '')
+                    : (string) ($ingressPayload['nombreBodega'] ?? ''),
                 'usuario' => $usuario['nombre'] ?? 'anonymous',
+                'tipoInventario' => $ingressPayload['tipoInventario'] ?? 0,
             ]];
         }
 
@@ -295,20 +713,66 @@ class InventarioService
             throw new \Exception('Error de datos, no se encuentra el usuario logeado');
         }
 
+        $normalizedItems = [];
         foreach ($items as $item) {
             $productId = (string) ($item['idProducto'] ?? $item['cod_producto'] ?? '');
             $quantity = (float) ($item['cantidad'] ?? 0);
+            $inventoryType = (int) ($item['tipoInventario'] ?? $ingressPayload['tipoInventario'] ?? 0);
             $warehouseValue = $item['bodega'] ?? $item['idBodega'] ?? 0;
             $warehouse = is_array($warehouseValue)
                 ? (int) ($warehouseValue['id'] ?? 0)
                 : (int) $warehouseValue;
 
-            if (trim($productId) === '' || $warehouse <= 0 || $quantity <= 0) {
-                continue;
+            if (trim($productId) === ''
+                || $warehouse <= 0
+                || !in_array($inventoryType, [1, 2], true)
+                || !is_finite($quantity)
+                || ($inventoryType === 1 && $quantity < 0)
+                || ($inventoryType === 2 && $quantity === 0.0)
+                || abs($quantity) > 99999999.99) {
+                throw new \Exception('Producto, bodega o cantidad invalida para el inventario');
             }
 
-            $this->repository->savePrechartRow($productId, $userId, $quantity, $warehouse);
+            $this->assertAuthorizedWarehouse($userId, $warehouse);
+            $normalizedItems[] = [
+                'idProducto' => $productId,
+                'cantidad' => $quantity,
+                'bodega' => $warehouse,
+                'tipoInventario' => $inventoryType,
+            ];
             $ingressId = $warehouse;
+        }
+
+        if ($normalizedItems !== []) {
+            $warehouseIds = array_values(array_unique(array_column($normalizedItems, 'bodega')));
+            sort($warehouseIds, SORT_NUMERIC);
+            $this->repository->beginTransactionInternal();
+            try {
+                foreach ($warehouseIds as $warehouseId) {
+                    if (!$this->repository->lockActiveWarehouse((int) $warehouseId)) {
+                        throw new \Exception('La bodega no existe o no esta activa');
+                    }
+                }
+                foreach ($normalizedItems as $item) {
+                    if (!$this->repository->lockActiveProduct($item['idProducto'])) {
+                        throw new \Exception('El producto ' . $item['idProducto'] . ' no existe o esta inactivo');
+                    }
+                    $product = $this->repository->getProductRowById($item['idProducto']);
+                    if ((string) ($product['tipo_producto'] ?? '') === '2') {
+                        throw new \Exception('Los productos de servicio no participan en el inventario fisico');
+                    }
+                    $this->repository->savePrechartRow(
+                        $item['idProducto'],
+                        $userId,
+                        $item['cantidad'],
+                        $item['bodega']
+                    );
+                }
+                $this->repository->commitInternal();
+            } catch (\Throwable $e) {
+                $this->repository->rollBackInternal();
+                throw $e;
+            }
         }
 
         $persisted = $ingressId > 0 ? $this->repository->getPrechartRows($userId, $ingressId) : [];
@@ -326,9 +790,16 @@ class InventarioService
 
     public function getWarehouses(): array
     {
-        $this->resolveAuthenticatedUser();
+        $user = $this->resolveAuthenticatedUserForResource('inventario_consultar');
+        $authorizedIds = [];
+        foreach ($this->getAuthorizedWarehouseScopes((int) ($user['id'] ?? 0)) as $scope) {
+            $authorizedIds[(int) $scope['idBodega']] = true;
+        }
 
-        $warehouses = $this->decodeJsonRows($this->repository->getWarehouses());
+        $warehouses = array_values(array_filter(
+            $this->decodeJsonRows($this->repository->getWarehouses()),
+            static fn (array $warehouse): bool => isset($authorizedIds[(int) ($warehouse['id'] ?? 0)])
+        ));
 
         return [
             'warehouses' => $warehouses,
@@ -486,7 +957,7 @@ class InventarioService
 
     public function getProductExistenceByDocument(string $productId, int $documentOrder): array
     {
-        $this->resolveAuthenticatedUser();
+        $user = $this->resolveAuthenticatedUser();
 
         if (trim($productId) === '' || $documentOrder <= 0) {
             throw new \Exception('Falta el id del producto a validar');
@@ -498,11 +969,8 @@ class InventarioService
         }
 
         $warehouseId = (int) ($warehouse['idBodegaStock'] ?? 0);
+        $this->assertAuthorizedSalesWarehouse((int) ($user['id'] ?? 0), $warehouseId);
         $productExistence = $this->repository->getProductExistence($productId, $warehouseId);
-        if ($productExistence === null) {
-            $this->repository->createProductExistence($productId, $warehouseId);
-            $productExistence = $this->repository->getProductExistence($productId, $warehouseId);
-        }
 
         $productExistence ??= [
             'nombreBodega' => '',
@@ -544,7 +1012,11 @@ class InventarioService
 
     public function searchLegacyOdooProduct(array $payload = []): array
     {
-        $this->resolveAuthenticatedUser();
+        $user = $this->resolveAuthenticatedUser();
+        $allowedWarehouses = [];
+        foreach ($this->getAuthorizedWarehouseScopes((int) ($user['id'] ?? 0)) as $scope) {
+            $allowedWarehouses[(int) $scope['idBodega']] = true;
+        }
 
         $searchText = trim((string) ($payload['_data'] ?? ''));
         $limit = isset($payload['_limit']) && is_numeric($payload['_limit'])
@@ -563,7 +1035,8 @@ class InventarioService
             offset: $offset
         );
 
-        $data = array_map(function (array $row): array {
+        $data = array_map(function (array $row) use ($allowedWarehouses): array {
+            $warehouseId = (int) ($row['id_bodega'] ?? $row['idBodega'] ?? 0);
             return [
                 'id' => $row['id'] ?? '',
                 'price' => (float) ($row['precioVenta'] ?? 0),
@@ -583,7 +1056,9 @@ class InventarioService
                     'cnt' => 0,
                     'datos' => [],
                 ],
-                'cantidad' => (float) ($row['cant_actual'] ?? 0),
+                'cantidad' => $warehouseId > 0 && isset($allowedWarehouses[$warehouseId])
+                    ? (float) ($row['cant_actual'] ?? 0)
+                    : 0,
             ];
         }, $rows);
 
@@ -598,13 +1073,8 @@ class InventarioService
 
     public function returnProductSale(mixed $product): array
     {
-        $this->resolveAuthenticatedUser();
-
         $line = is_array($product) ? $product : [];
-        $response = $this->repository->returnProductSaleLine((int) ($line['id'] ?? 0));
-        if ((int) ($response[0]['_result'] ?? 100) !== 100) {
-            throw new \Exception('error procedimiento sp_devolver_producto ' . (string) ($response[0]['msg'] ?? ''));
-        }
+        $this->returnAuthorizedSaleLine((int) ($line['id'] ?? 0));
 
         return [
             'message' => 'Producto devuelto correctamente',
@@ -615,7 +1085,30 @@ class InventarioService
 
     private function buildProductsResponse(array $products, string $query): array
     {
-        $this->resolveAuthenticatedUser();
+        $user = $this->resolveAuthenticatedUser();
+        $allowedWarehouses = [];
+        foreach ($this->getAuthorizedWarehouseScopes((int) ($user['id'] ?? 0)) as $scope) {
+            $allowedWarehouses[(int) $scope['idBodega']] = true;
+        }
+
+        foreach ($products as &$product) {
+            if (!is_array($product) || !isset($product['existencias']) || !is_array($product['existencias'])) {
+                continue;
+            }
+
+            $product['existencias'] = array_values(array_filter(
+                $product['existencias'],
+                static function (mixed $existence) use ($allowedWarehouses): bool {
+                    if (!is_array($existence)) {
+                        return false;
+                    }
+
+                    $warehouseId = (int) ($existence['id_bodega'] ?? $existence['idBodega'] ?? 0);
+                    return $warehouseId > 0 && isset($allowedWarehouses[$warehouseId]);
+                }
+            ));
+        }
+        unset($product);
 
         return [
             'products' => array_values($products),
@@ -624,15 +1117,109 @@ class InventarioService
         ];
     }
 
-    private function resolveAuthenticatedUser(): array
+    private function resolveAuthenticatedUser(bool $requireInventoryResource = false): array
     {
-        $authResult = $this->authContext->resolve($this->request);
+        $authResult = $requireInventoryResource
+            ? $this->authContext->resolve($this->request, false, 'inventarios')
+            : $this->authContext->resolve($this->request);
 
         if (!($authResult['success'] ?? false)) {
-            throw new \Exception('Usuario no autenticado');
+            throw new \Exception(
+                $requireInventoryResource
+                    ? 'Usuario no autenticado o sin permisos para inventario'
+                    : 'Usuario no autenticado'
+            );
         }
 
         return $authResult['compact_user'] ?? [];
+    }
+
+    private function resolveAuthenticatedUserForResource(string $resource): array
+    {
+        $authResult = $this->authContext->resolve($this->request, false, $resource);
+        if (!($authResult['success'] ?? false)) {
+            throw new \Exception('Usuario no autenticado o sin permisos para la operacion solicitada');
+        }
+
+        return $authResult['compact_user'] ?? [];
+    }
+
+    private function getAuthorizedWarehouseScopes(int $userId): array
+    {
+        if ($userId <= 0) {
+            throw new \Exception('Usuario no autenticado');
+        }
+
+        return array_values(array_filter(
+            $this->authContext->getUserWarehouseScopes($userId),
+            static fn (array $scope): bool => (int) ($scope['idBodega'] ?? 0) > 0
+        ));
+    }
+
+    private function assertAuthorizedWarehouse(int $userId, int $warehouseId): void
+    {
+        if ($warehouseId <= 0) {
+            throw new \Exception('No tiene acceso a la bodega solicitada');
+        }
+
+        foreach ($this->getAuthorizedWarehouseScopes($userId) as $scope) {
+            if ((int) $scope['idBodega'] === $warehouseId) {
+                return;
+            }
+        }
+
+        throw new \Exception('No tiene acceso a la bodega solicitada');
+    }
+
+    private function assertAuthorizedSalesWarehouse(int $userId, int $warehouseId): void
+    {
+        if ($userId <= 0 || $warehouseId <= 0) {
+            throw new \Exception('No tiene acceso a la bodega del documento');
+        }
+
+        foreach ($this->authContext->getUserSalesWarehouseScopes($userId) as $scope) {
+            if ((int) ($scope['idBodega'] ?? 0) === $warehouseId) {
+                return;
+            }
+        }
+
+        throw new \Exception('No tiene acceso a la bodega del documento');
+    }
+
+    private function assertAuthorizedWarehousePair(int $userId, int $sourceId, int $targetId): void
+    {
+        if ($sourceId <= 0 || $targetId <= 0 || $sourceId === $targetId) {
+            throw new \Exception('Seleccione bodegas de origen y destino diferentes');
+        }
+
+        $this->assertAuthorizedWarehouse($userId, $sourceId);
+        $this->assertAuthorizedWarehouse($userId, $targetId);
+    }
+
+    private function assertTransferWarehousePairAccessible(int $userId, array $transfer): void
+    {
+        $this->assertAuthorizedWarehousePair(
+            $userId,
+            (int) ($transfer['id_bodega_origen'] ?? 0),
+            (int) ($transfer['id_bodega_destino'] ?? 0)
+        );
+    }
+
+    private function assertTransferWarehouseAtLeastOneAccessible(int $userId, array $transfer): void
+    {
+        $authorizedIds = array_fill_keys(
+            array_map(
+                static fn (array $scope): int => (int) $scope['idBodega'],
+                $this->getAuthorizedWarehouseScopes($userId)
+            ),
+            true
+        );
+        $sourceId = (int) ($transfer['id_bodega_origen'] ?? 0);
+        $targetId = (int) ($transfer['id_bodega_destino'] ?? 0);
+
+        if (!isset($authorizedIds[$sourceId]) && !isset($authorizedIds[$targetId])) {
+            throw new \Exception('Traslado no encontrado o no autorizado');
+        }
     }
 
     private function validateProductPayload(array $product): void
@@ -698,6 +1285,7 @@ class InventarioService
 
     private function hydrateProductResponse(string $productId): array
     {
+        $user = $this->resolveAuthenticatedUser();
         $response = $this->repository->getProductComplete($productId);
         $row = $response[0] ?? [];
         $product = $this->decodeJsonField($row['producto'] ?? null) ?? [];
@@ -712,6 +1300,21 @@ class InventarioService
 
         $product['precios'] = $this->decodeJsonField($row['precios'] ?? null) ?? [];
         $product['existencias'] = $this->decodeJsonField($row['existencias'] ?? null) ?? [];
+        $allowedWarehouses = [];
+        foreach ($this->getAuthorizedWarehouseScopes((int) ($user['id'] ?? 0)) as $scope) {
+            $allowedWarehouses[(int) $scope['idBodega']] = true;
+        }
+        $product['existencias'] = array_values(array_filter(
+            $product['existencias'],
+            static function (mixed $existence) use ($allowedWarehouses): bool {
+                if (!is_array($existence)) {
+                    return false;
+                }
+
+                $warehouseId = (int) ($existence['id_bodega'] ?? $existence['idBodega'] ?? 0);
+                return $warehouseId > 0 && isset($allowedWarehouses[$warehouseId]);
+            }
+        ));
 
         return [
             'product' => $product,
@@ -719,6 +1322,43 @@ class InventarioService
             'count' => 1,
             'query' => 'getProductoCompleto',
         ];
+    }
+
+    private function returnAuthorizedSaleLine(int $lineId): array
+    {
+        $user = $this->resolveAuthenticatedUser();
+        $userId = (int) ($user['id'] ?? 0);
+        if ($lineId <= 0) {
+            throw new \Exception('Línea de venta inválida');
+        }
+
+        $warehouseId = $this->repository->getWarehouseIdForDocumentLine($lineId);
+        if ($warehouseId === null || $warehouseId <= 0) {
+            throw new \Exception('No se puede determinar la bodega de la devolución');
+        }
+        $this->assertAuthorizedSalesWarehouse($userId, $warehouseId);
+
+        $this->repository->beginTransactionInternal();
+        try {
+            if (!$this->repository->lockActiveWarehouse($warehouseId)) {
+                throw new \Exception('La bodega asignada no existe o no esta activa');
+            }
+
+            $result = $this->repository->returnProductSaleLine($lineId);
+            $firstRow = $result[0] ?? [];
+            $status = (int) ($firstRow['_result'] ?? 0);
+            if ($status !== 100) {
+                throw new \Exception(
+                    'error procedimiento sp_devolver_producto ' . (string) ($firstRow['msg'] ?? '')
+                );
+            }
+
+            $this->repository->commitInternal();
+            return [$firstRow, $status];
+        } catch (\Throwable $e) {
+            $this->repository->rollBackInternal();
+            throw $e;
+        }
     }
 
     private function normalizeProductPayload(array $product, bool $updating): array
