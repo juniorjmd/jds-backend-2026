@@ -25,7 +25,8 @@ class VentasController
                 documentOrder: (int) $this->request->input('ordenDocumento', 0),
                 payments: $this->normalizePayments($this->request->input('pagos', [])),
                 installments: (int) $this->request->input('numCuotas', 1),
-                installmentDays: (int) $this->request->input('numDiasCuotas', 30)
+                installmentDays: (int) $this->request->input('numDiasCuotas', 30),
+                requestId: (string) $this->request->input('_request_id', '')
             );
 
             $this->sendLegacyPayload($result);
@@ -45,7 +46,8 @@ class VentasController
                 externalInvoice: (string) $this->request->input('facturaExterna', ''),
                 supplierId: (int) $this->request->input('proveedor', 0),
                 establishmentId: (int) $this->request->input('establecimiento', 0),
-                date: (string) $this->request->input('fecha', '')
+                date: (string) $this->request->input('fecha', ''),
+                requestId: (string) $this->request->input('_request_id', '')
             );
 
             $this->sendLegacyPayload($result);

@@ -22,6 +22,72 @@ class VentasRepository extends BaseRepository
         return parent::rollBack();
     }
 
+    public function lockDocumentForUpdate(int $documentOrder): ?array
+    {
+        return $this->fetchOne(
+            'SELECT * FROM documentos WHERE orden = :documento LIMIT 1 FOR UPDATE',
+            ['documento' => $documentOrder]
+        );
+    }
+
+    public function getPurchaseIdempotencyPayload(int $documentOrder): array
+    {
+        $document = $this->fetchOne(
+            'SELECT orden, idDocumentoFinal, cliente, id_cliente, establecimiento,
+                    caja, fecha, hora, usuario, cod_vendedor, vendedor, valorParcial,
+                    descuento, valorTotal, campo_info_1, campo_info_2, campo_info_3
+             FROM documentos
+             WHERE orden = :documento
+             LIMIT 1',
+            ['documento' => $documentOrder]
+        );
+
+        $lines = $this->fetchAll(
+            'SELECT id, idProducto, nombreProducto, presioVenta, porcent_iva,
+                    presioSinIVa, IVA, cantidadVendida, valorTotal,
+                    cant_real_descontada, id_existencia, estado_linea_venta
+             FROM documentos_listado_productos
+             WHERE orden = :documento
+               AND estado_linea_venta = \'A\'
+             ORDER BY id',
+            ['documento' => $documentOrder]
+        );
+
+        return [
+            'document' => $document ?? [],
+            'lines' => $lines,
+        ];
+    }
+
+    public function getPurchaseApplication(int $documentOrder): ?array
+    {
+        return $this->fetchOne(
+            'SELECT id, id_documento, revision, request_id, content_hash, estado,
+                    id_usuario, fecha_aplicacion, fecha_reversion
+             FROM documentos_compra_aplicaciones
+             WHERE id_documento = :documento
+             ORDER BY revision DESC
+             LIMIT 1',
+            ['documento' => $documentOrder]
+        );
+    }
+
+    public function setPurchaseApplicationContext(
+        int $documentOrder,
+        string $requestId,
+        string $contentHash,
+        int $revision,
+        int $userId
+    ): void {
+        $this->db->exec(
+            'SET @jds_purchase_request_id = ' . $this->db->quote($requestId)
+            . ', @jds_purchase_content_hash = ' . $this->db->quote($contentHash)
+            . ', @jds_purchase_revision = ' . (string) $revision
+            . ', @jds_purchase_document = ' . (string) $documentOrder
+            . ', @jds_purchase_user = ' . (string) $userId
+        );
+    }
+
     public function replaceDocumentPayments(int $documentOrder, array $payments): void
     {
         $this->execute('DELETE FROM documentos_pagos WHERE idDocumento = :documento', [

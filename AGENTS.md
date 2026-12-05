@@ -139,3 +139,35 @@ Una migración de módulo se considera terminada solo si:
 - no rompe login existente
 - no deja debug activo
 - deja código legible y modular
+
+## Política de documentación del workspace
+
+- Toda documentación técnica, funcional, arquitectónica y operativa se guarda
+  exclusivamente en el repositorio
+  [jds-docs-2026](https://github.com/juniorjmd/jds-docs-2026), rama `main`.
+- Este repositorio conserva únicamente README mínimo e instrucciones
+  operativas; no crear informes de fase, auditorías, matrices, benchmarks,
+  resultados o planes aquí.
+- El código PHP y las pruebas ejecutables permanecen en este backend.
+- Scripts SQL ejecutables (migraciones, rutinas, triggers, vistas, diagnósticos,
+  validaciones y benchmarks) permanecen en `storage/sql/`.
+- Los resultados de pruebas y documentación relacionada van a `jds-docs`; sus
+  tests ejecutables permanecen en `tests/`.
+- No versionar secretos, datos reales, dumps completos, logs ni dependencias
+  generadas. `.gitignore` no desrastrea archivos ya versionados.
+- No confundir candidato, aplicado en pruebas, instalado en una base y aprobado
+  para producción. No ejecutar SQL o migraciones sin autorización y preflight
+  del entorno.
+- Si `jds-docs` no está disponible, informar el bloqueo; no crear un informe
+  temporal en este repositorio.
+
+## Protocolo de cierre obligatorio
+
+- Al cerrar una tarea ejecutar las pruebas correspondientes y registrar resultados
+  reales sin declarar pruebas no ejecutadas.
+- Publicar únicamente en la rama de trabajo autorizada; no publicar código PHP
+  en main ni mezclar cambios ajenos.
+- Generar un único informe consolidado en `jds-docs-2026/main`, preservar la
+  coordinación funcional cuando cambien contratos y verificar el commit remoto.
+- No hacer merges, force push, despliegues, reescritura de historial ni cambios
+  sobre bases operativas salvo autorización específica posterior.

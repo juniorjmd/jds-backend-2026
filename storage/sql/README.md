@@ -1,5 +1,10 @@
 # SQL Hardening
 
+La documentación, los resultados y el catálogo de scripts se centralizan en
+[`jds-docs-2026`](https://github.com/juniorjmd/jds-docs-2026). Este directorio
+conserva únicamente scripts ejecutables y referencias SQL históricas
+explícitamente marcadas; verifique su estado antes de ejecutar.
+
 Archivo principal:
 
 - `2026-04-10_hardening_documentos_trigger.sql`
@@ -27,3 +32,16 @@ Importante:
 `2026-12-03_restaurar_vistas_jds_carwash.sql` contiene las definiciones finales recuperadas del respaldo de abril de 2026. Aplícalo en `jds_carwash` después de importar sus tablas y rutinas si la restauración dejó vistas que solo devuelven constantes. El archivo también crea `vw_act_det_categoria` cuando falta.
 
 `2026-12-03_restaurar_vw_sucursales.sql` restaura por separado la vista que usa la carga inicial de Angular.
+
+## Fase 3.3 - idempotencia de compras
+
+- `2026-12-04_compra_idempotencia_migracion.sql`: crea la estructura persistente
+  y el procedimiento reclamo de aplicaciones. Tiene preflight crítico y solo
+  permite `jds_carwash_test` en `127.0.0.1:3307`.
+- `2026-12-04_compra_trigger_idempotente.sql`: reemplaza
+  `documentos_AFTER_UPDATE` con una versión que delega compras al procedimiento
+  idempotente y bloquea ediciones de compras ya aplicadas cuando la reversión
+  no está disponible.
+
+Estos scripts no se han ejecutado. El bloque C de reversión/reaplicación
+permanece limitado hasta contar con una política contable aprobada.

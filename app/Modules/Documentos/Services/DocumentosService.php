@@ -451,9 +451,15 @@ class DocumentosService
         }
     }
 
-    public function closeInvoiceDocument(int $documentId): array
+    public function closeInvoiceDocument(int $documentId, string $requestId = ''): array
     {
-        return $this->closeDocumentByType($documentId, 'venta', true, 'Documento de factura cerrado correctamente');
+        return $this->closeDocumentByType(
+            $documentId,
+            'venta',
+            true,
+            'Documento de factura cerrado correctamente',
+            $requestId
+        );
     }
 
     public function closeRemisionDocument(int $documentId): array
@@ -696,7 +702,13 @@ class DocumentosService
         }
     }
 
-    private function closeDocumentByType(int $documentId, string $typeName, bool $touchDateTime, string $message): array
+    private function closeDocumentByType(
+        int $documentId,
+        string $typeName,
+        bool $touchDateTime,
+        string $message,
+        string $requestId = ''
+    ): array
     {
         $this->requireValidDocumentId($documentId);
         $repository = $this->repository();
@@ -707,7 +719,26 @@ class DocumentosService
                 throw new \RuntimeException('Error al obtener los datos del documento enviado !!!', 404);
             }
 
-            $repository->updateDocumentTypeByName($documentId, $typeName, $touchDateTime);
+            $isPurchase = $repository->isPurchaseDraftDocument($documentId);
+            $resolvedTypeName = $isPurchase ? 'comprobante_compras' : $typeName;
+
+            if ($isPurchase) {
+                $payload = $repository->getPurchaseIdempotencyPayload($documentId);
+                $payments = $repository->getDocumentPayments($documentId);
+                $contentHash = $this->buildPurchaseContentHash($payload, $payments);
+                $requestId = $this->normalizePurchaseRequestId($requestId);
+                $userId = $this->requireAuthenticatedUserId();
+                $repository->lockDocumentForUpdate($documentId);
+                $repository->setPurchaseApplicationContext(
+                    $documentId,
+                    $requestId,
+                    $contentHash,
+                    1,
+                    $userId
+                );
+            }
+
+            $repository->updateDocumentTypeByName($documentId, $resolvedTypeName, $touchDateTime);
             $this->assertProcedureSuccess($repository->closeDocumentPayments($documentId), 'actualizaCierresPagos');
             $this->assertProcedureSuccess($repository->updateBonosBalance($documentId), 'sp_actualizar_saldo_bonos');
             $documentoFinal = $this->fetchDocumentObject($documentId);
@@ -1066,6 +1097,55 @@ class DocumentosService
     private function buildLegacySummaryTraceId(int $userId): string
     {
         return (string) $userId . date('U');
+    }
+
+    private function normalizePurchaseRequestId(string $requestId): string
+    {
+        $requestId = trim($requestId);
+        if ($requestId === '') {
+            $requestId = bin2hex(random_bytes(16));
+        }
+        if (strlen($requestId) > 128) {
+            throw new \RuntimeException('El identificador de solicitud excede 128 caracteres', 422);
+        }
+        return $requestId;
+    }
+
+    private function buildPurchaseContentHash(array $payload, array $payments): string
+    {
+        $canonicalPayments = array_values(array_filter(
+            $payments,
+            static fn (mixed $item): bool => is_array($item)
+        ));
+        foreach ($canonicalPayments as &$payment) {
+            ksort($payment);
+        }
+        unset($payment);
+        usort($canonicalPayments, static function (array $left, array $right): int {
+            return strcmp(
+                json_encode($left, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                json_encode($right, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+            );
+        });
+
+        $lines = array_values($payload['lines'] ?? []);
+        foreach ($lines as &$line) {
+            ksort($line);
+        }
+        unset($line);
+        $document = $payload['document'] ?? [];
+        ksort($document);
+
+        $canonical = [
+            'document' => $document,
+            'lines' => $lines,
+            'payments' => $canonicalPayments,
+        ];
+
+        return hash(
+            'sha256',
+            json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
     }
 
     private function hasSummaryHourRange(): bool

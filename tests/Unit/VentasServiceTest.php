@@ -52,7 +52,8 @@ class VentasRepositoryStub extends VentasRepository
         private array $creditAbonos = [],
         private ?array $saleDocument = null,
         private ?array $product = null,
-        private ?array $existence = null
+        private ?array $existence = null,
+        private ?array $purchaseApplication = null
     ) {
     }
 
@@ -60,6 +61,28 @@ class VentasRepositoryStub extends VentasRepository
     public function commitTransaction(): bool { return true; }
     public function rollBackTransaction(): bool { return true; }
     public function replaceDocumentPayments(int $documentOrder, array $payments): void {}
+    public function lockDocumentForUpdate(int $documentOrder): ?array
+    {
+        return $this->documentRows[$documentOrder] ?? null;
+    }
+    public function getPurchaseIdempotencyPayload(int $documentOrder): array
+    {
+        return [
+            'document' => $this->documentRows[$documentOrder] ?? [],
+            'lines' => [],
+        ];
+    }
+    public function getPurchaseApplication(int $documentOrder): ?array
+    {
+        return $this->purchaseApplication;
+    }
+    public function setPurchaseApplicationContext(
+        int $documentOrder,
+        string $requestId,
+        string $contentHash,
+        int $revision,
+        int $userId
+    ): void {}
     public function getDocumentRow(int $documentOrder): ?array { return $this->documentRows[$documentOrder] ?? null; }
     public function getDocumentObjectRow(int $documentOrder, bool $purchase = false): ?array { return $purchase ? ($this->purchaseObjectRows[$documentOrder] ?? null) : ($this->objectRows[$documentOrder] ?? null); }
     public function updateSalesCreditDocument(int $documentOrder, string $counterName): bool { return true; }
@@ -101,6 +124,7 @@ class VentasServiceTest
         $this->testAssignSalesCreditPayments();
         $this->testAssignPurchaseCreditPayments();
         $this->testUpdatePurchaseCreditPayments();
+        $this->testAppliedPurchaseEditIsRejected();
         $this->testInsertSaleProduct();
         $this->testServiceSaleDoesNotTouchStock();
         $this->testConcurrentStockUpdateRejected();
@@ -233,6 +257,51 @@ class VentasServiceTest
 
             if (($result['data']['documentoFinal']['orden'] ?? 0) !== 654) {
                 throw new \Exception('Unexpected edited purchase credit response');
+            }
+
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testAppliedPurchaseEditIsRejected(): void
+    {
+        echo "TEST 5: applied purchase edit is rejected before mutation... ";
+
+        try {
+            $service = new VentasService(
+                new Request('POST', [], [], [], []),
+                new VentasServiceAuthContextStub(true),
+                new VentasRepositoryStub(
+                    documentRows: [
+                        655 => ['orden' => 655, 'valorTotal' => 100000],
+                    ],
+                    purchaseApplication: [
+                        'estado' => 'APLICADA',
+                        'revision' => 1,
+                    ]
+                )
+            );
+
+            try {
+                $service->updatePurchaseCreditPayments(
+                    655,
+                    [['idMedioDePago' => 1, 'valorPagado' => 100000]],
+                    1,
+                    30,
+                    'FAC-655',
+                    5,
+                    8,
+                    '2026-04-07'
+                );
+                throw new \Exception('Applied purchase edit was not rejected');
+            } catch (\RuntimeException $e) {
+                if ($e->getCode() !== 409) {
+                    throw $e;
+                }
             }
 
             echo "✓ PASSED\n";

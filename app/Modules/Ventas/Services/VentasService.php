@@ -38,16 +38,38 @@ class VentasService
         int $documentOrder,
         array $payments,
         int $installments = 1,
-        int $installmentDays = 30
+        int $installmentDays = 30,
+        string $requestId = ''
     ): array {
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
-        $summary = $this->replacePayments($documentOrder, $payments);
+        $summary = $this->summarizePayments($payments);
 
         $repository = $this->repository();
         $repository->beginTransaction();
 
         try {
+            $documentLocked = $repository->lockDocumentForUpdate($documentOrder);
+            if ($documentLocked === null) {
+                throw new \RuntimeException('El documento enviado no existe', 404);
+            }
+
+            $repository->replaceDocumentPayments($documentOrder, $payments);
+            $contentHash = $this->buildPurchaseContentHash(
+                $repository->getPurchaseIdempotencyPayload($documentOrder),
+                $payments
+            );
+            $requestId = $this->normalizeRequestId($requestId);
+            $authResult = $this->authContext->resolve($this->request);
+            $userId = (int) ($authResult['compact_user']['id'] ?? $authResult['user_id'] ?? 0);
+            $repository->setPurchaseApplicationContext(
+                $documentOrder,
+                $requestId,
+                $contentHash,
+                1,
+                $userId
+            );
+
             $repository->updatePurchaseCreditDocument($documentOrder);
             $document = $this->requireDocumentRow($documentOrder);
             $repository->insertAccountDocumentFromBase(
@@ -67,6 +89,8 @@ class VentasService
                 'valor_total_pagado' => $summary['total'],
                 'num_cuotas' => $installments,
                 'num_dias_cuotas' => $installmentDays,
+                'request_id' => $requestId,
+                'content_hash' => $contentHash,
             ]);
         } catch (\Throwable $e) {
             $repository->rollBackTransaction();
@@ -82,16 +106,31 @@ class VentasService
         string $externalInvoice = '',
         int $supplierId = 0,
         int $establishmentId = 0,
-        string $date = ''
+        string $date = '',
+        string $requestId = ''
     ): array {
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
-        $summary = $this->replacePayments($documentOrder, $payments);
+        $summary = $this->summarizePayments($payments);
 
         $repository = $this->repository();
         $repository->beginTransaction();
 
         try {
+            $documentLocked = $repository->lockDocumentForUpdate($documentOrder);
+            if ($documentLocked === null) {
+                throw new \RuntimeException('El documento enviado no existe', 404);
+            }
+
+            $application = $repository->getPurchaseApplication($documentOrder);
+            if ($application !== null && ($application['estado'] ?? '') === 'APLICADA') {
+                throw new \RuntimeException(
+                    'La compra ya fue aplicada. La edición requiere una reversión y reaplicación autorizada.',
+                    409
+                );
+            }
+
+            $repository->replaceDocumentPayments($documentOrder, $payments);
             $repository->updateEditedPurchaseCreditDocument(
                 $documentOrder,
                 $externalInvoice,
@@ -384,6 +423,51 @@ class VentasService
         $this->repository()->replaceDocumentPayments($documentOrder, $payments);
 
         return $summary;
+    }
+
+    private function normalizeRequestId(string $requestId): string
+    {
+        $requestId = trim($requestId);
+        if ($requestId === '') {
+            $requestId = bin2hex(random_bytes(16));
+        }
+        if (strlen($requestId) > 128) {
+            throw new \RuntimeException('El identificador de solicitud excede 128 caracteres', 422);
+        }
+        return $requestId;
+    }
+
+    private function buildPurchaseContentHash(array $payload, array $payments): string
+    {
+        $canonicalPayments = array_map(static function (array $payment): array {
+            ksort($payment);
+            return $payment;
+        }, array_values(array_filter($payments, static fn (mixed $item): bool => is_array($item))));
+        usort($canonicalPayments, static function (array $left, array $right): int {
+            return strcmp(
+                json_encode($left, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                json_encode($right, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+            );
+        });
+
+        $lines = array_values($payload['lines'] ?? []);
+        foreach ($lines as &$line) {
+            ksort($line);
+        }
+        unset($line);
+        $document = $payload['document'] ?? [];
+        ksort($document);
+
+        $canonical = [
+            'document' => $document,
+            'lines' => $lines,
+            'payments' => $canonicalPayments,
+        ];
+
+        return hash(
+            'sha256',
+            json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        );
     }
 
     private function buildLegacyDocumentResponse(array $documentoFinal, array $summary): array

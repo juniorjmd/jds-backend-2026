@@ -143,6 +143,17 @@ class DocumentosRepositoryStub extends DocumentosRepository
     public function insertPaymentReturnTransactionFromMedium(int $mediumId, float $amount, int $fallbackAccountId, int $userId, int $operationId, int $thirdPartyId): bool { return true; }
     public function executeResumenProcedure(string $procedure, array $params): array { return $this->summaryResults[$procedure] ?? []; }
     public function findSalesDocumentOrdersByCustomerSearch(string $search): array { return $this->customerOrders; }
+    public function lockDocumentForUpdate(int $documentId): ?array { return $this->documentRows[$documentId] ?? null; }
+    public function isPurchaseDraftDocument(int $documentId): bool { return false; }
+    public function getPurchaseIdempotencyPayload(int $documentId): array { return ['document' => [], 'lines' => []]; }
+    public function getDocumentPayments(int $documentId): array { return []; }
+    public function setPurchaseApplicationContext(
+        int $documentId,
+        string $requestId,
+        string $contentHash,
+        int $revision,
+        int $userId
+    ): void {}
 }
 
 class DocumentosServiceTest

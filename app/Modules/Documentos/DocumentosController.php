@@ -181,7 +181,10 @@ class DocumentosController
     public function closeInvoiceDocument(): void
     {
         try {
-            Response::ok($this->service->closeInvoiceDocument((int) $this->request->input('_documento', 0)));
+            Response::ok($this->service->closeInvoiceDocument(
+                (int) $this->request->input('_documento', 0),
+                (string) $this->request->input('_request_id', '')
+            ));
         } catch (\Throwable $e) {
             $this->failFromThrowable('CERRAR_DOCUMENTO_FACTURA_ERROR', $e);
         }
