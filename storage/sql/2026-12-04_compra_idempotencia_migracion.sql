@@ -1,49 +1,7 @@
--- FASE 3.3 - Bloque A: idempotencia persistente de compras
--- Ejecutar exclusivamente en jds_carwash_test antes de una futura aprobacion.
--- Precondiciones verificables al inicio del script:
---   DATABASE() = jds_carwash_test
---   @@port = 3307
---   tablas: documentos, documentos_listado_productos,
---   tipos_de_documentos, cnt_operaciones, cnt_transacciones,
---   inv_mst_producto_existencias, inv_mst_producto
--- No contiene COMMIT, ROLLBACK ni START TRANSACTION.
-
-DROP PROCEDURE IF EXISTS sp_phase33_compra_preflight;
-
-DELIMITER $$
-CREATE PROCEDURE sp_phase33_compra_preflight()
-BEGIN
-    DECLARE v_missing INT DEFAULT 0;
-
-    IF DATABASE() <> 'jds_carwash_test' OR @@port <> 3307 THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Fase 3.3: migracion permitida solo en jds_carwash_test puerto 3307';
-    END IF;
-
-    SELECT COUNT(*)
-    INTO v_missing
-    FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA = 'jds_carwash_test'
-      AND TABLE_NAME IN (
-        'documentos',
-        'documentos_listado_productos',
-        'tipos_de_documentos',
-        'cnt_operaciones',
-        'cnt_transacciones',
-        'inv_mst_producto_existencias',
-        'inv_mst_producto'
-      )
-      HAVING COUNT(*) < 7;
-
-    IF v_missing > 0 THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Fase 3.3: faltan tablas precondicionantes';
-    END IF;
-END$$
-DELIMITER ;
-
-CALL sp_phase33_compra_preflight();
-DROP PROCEDURE sp_phase33_compra_preflight;
+-- FASE 3.3.1 - Idempotencia persistente de compras
+-- SOLO: jds_carwash_test en 127.0.0.1:3307.
+-- Este archivo no contiene COMMIT, ROLLBACK ni START TRANSACTION.
+-- El ejecutor externo debe ejecutar el preflight antes de enviar estas sentencias.
 
 CREATE TABLE IF NOT EXISTS documentos_compra_aplicaciones (
     id INT NOT NULL AUTO_INCREMENT,
@@ -51,7 +9,7 @@ CREATE TABLE IF NOT EXISTS documentos_compra_aplicaciones (
     revision INT NOT NULL DEFAULT 1,
     request_id VARCHAR(128) NOT NULL,
     content_hash CHAR(64) NOT NULL,
-    estado ENUM('APLICADA','REVERSADA','FALLIDA') NOT NULL DEFAULT 'APLICADA',
+    estado ENUM('PENDIENTE','APLICADA','REVERSADA','FALLIDA') NOT NULL DEFAULT 'PENDIENTE',
     id_usuario INT NOT NULL,
     fecha_aplicacion DATETIME NULL,
     fecha_reversion DATETIME NULL,
@@ -72,21 +30,28 @@ CREATE PROCEDURE sp_aplicar_compra_idempotente(
     IN p_request_id VARCHAR(128),
     IN p_content_hash CHAR(64),
     IN p_usuario INT,
-    IN p_revision INT
+    IN p_revision INT,
+    OUT p_result INT,
+    OUT p_message VARCHAR(255)
 )
-BEGIN
+main_block: BEGIN
     DECLARE v_request_id VARCHAR(128);
     DECLARE v_hash CHAR(64);
     DECLARE v_revision INT;
-    DECLARE v_existing_request_hash CHAR(64);
+    DECLARE v_existing_hash CHAR(64);
+    DECLARE v_existing_document_id INT;
     DECLARE v_existing_document_hash CHAR(64);
     DECLARE v_existing_state VARCHAR(20);
     DECLARE v_request_count INT DEFAULT 0;
     DECLARE v_document_count INT DEFAULT 0;
 
-main_block: BEGIN
+    SET p_result = 100;
+    SET p_message = 'Compra procesada';
+
     IF p_id_documento <= 0 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Compra idempotente: documento invalido';
+        SET p_result = 422;
+        SET p_message = 'Documento de compra invalido';
+        LEAVE main_block;
     END IF;
 
     SELECT COUNT(*) INTO v_request_count
@@ -95,41 +60,23 @@ main_block: BEGIN
     FOR UPDATE;
 
     IF v_request_count = 0 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Compra idempotente: documento inexistente';
+        SET p_result = 404;
+        SET p_message = 'Documento de compra inexistente';
+        LEAVE main_block;
     END IF;
 
     SET v_request_id = NULLIF(TRIM(p_request_id), '');
     IF v_request_id IS NULL THEN
-        SET v_request_id = CONCAT('legacy-', p_id_documento, '-', COALESCE(p_revision, 1));
+        SET p_result = 422;
+        SET p_message = 'request_id requerido';
+        LEAVE main_block;
     END IF;
 
-    SET v_hash = NULLIF(LOWER(TRIM(p_content_hash)), '');
-    IF v_hash IS NULL THEN
-        SELECT SHA2(
-            GROUP_CONCAT(
-                CONCAT_WS('|',
-                    COALESCE(id, ''),
-                    COALESCE(idProducto, ''),
-                    COALESCE(cant_real_descontada, 0),
-                    COALESCE(presioVenta, 0),
-                    COALESCE(presioSinIVa, 0),
-                    COALESCE(porcent_iva, 0),
-                    COALESCE(IVA, 0),
-                    COALESCE(id_existencia, 0)
-                )
-                ORDER BY id
-                SEPARATOR ';'
-            ),
-            256
-        )
-        INTO v_hash
-        FROM documentos_listado_productos
-        WHERE orden = p_id_documento
-          AND estado_linea_venta = 'A';
-    END IF;
-
-    IF v_hash IS NULL THEN
-        SET v_hash = SHA2(CONCAT('documento:', p_id_documento), 256);
+    SET v_hash = LOWER(TRIM(p_content_hash));
+    IF v_hash NOT REGEXP '^[0-9a-f]{64}$' THEN
+        SET p_result = 422;
+        SET p_message = 'content_hash canonico invalido';
+        LEAVE main_block;
     END IF;
 
     SET v_revision = COALESCE(p_revision, 1);
@@ -137,39 +84,56 @@ main_block: BEGIN
         SET v_revision = 1;
     END IF;
 
-    SELECT content_hash, estado
-    INTO v_existing_request_hash, v_existing_state
+    SELECT id_documento, content_hash, estado
+    INTO v_existing_document_id, v_existing_hash, v_existing_state
     FROM documentos_compra_aplicaciones
     WHERE request_id = v_request_id
     LIMIT 1;
 
-    IF v_existing_request_hash IS NOT NULL THEN
-        IF v_existing_request_hash <> v_hash THEN
-            SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT = 'Compra idempotente: request_id ya usado con contenido distinto';
+    IF v_existing_hash IS NOT NULL THEN
+        IF v_existing_document_id <> p_id_documento THEN
+            SET p_result = 409;
+            SET p_message = 'request_id ya usado para otro documento';
+            LEAVE main_block;
+        END IF;
+        IF v_existing_hash <> v_hash THEN
+            SET p_result = 409;
+            SET p_message = 'request_id ya usado con contenido distinto';
+            LEAVE main_block;
         END IF;
 
-        SELECT 100 AS _result, 'Solicitud ya aplicada; efectos no repetidos' AS msg,
-               p_id_documento AS documento, v_request_id AS request_id,
-               v_revision AS revision;
+        IF v_existing_state = 'APLICADA' THEN
+            SET p_result = 100;
+            SET p_message = 'Solicitud ya aplicada; efectos no repetidos';
+            LEAVE main_block;
+        END IF;
+
+        IF v_existing_state = 'REVERSADA' THEN
+            SET p_result = 409;
+            SET p_message = 'Solicitud reversada; iniciar una revision nueva';
+            LEAVE main_block;
+        END IF;
+
+        SET p_result = 409;
+        SET p_message = 'Solicitud no disponible para reaplicacion';
         LEAVE main_block;
     END IF;
 
-    SELECT COUNT(*), MAX(content_hash), MAX(estado)
-    INTO v_document_count, v_existing_document_hash, v_existing_state
+    SELECT COUNT(*), MAX(content_hash)
+    INTO v_document_count, v_existing_document_hash
     FROM documentos_compra_aplicaciones
     WHERE id_documento = p_id_documento
-      AND revision = v_revision;
+      AND revision = v_revision
+      AND estado = 'APLICADA';
 
     IF v_document_count > 0 THEN
         IF v_existing_document_hash <> v_hash THEN
-            SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT = 'Compra ya aplicada con contenido distinto; use el flujo autorizado de reversión';
+            SET p_result = 409;
+            SET p_message = 'Compra aplicada con contenido distinto; use reversión autorizada';
+        ELSE
+            SET p_result = 100;
+            SET p_message = 'Compra ya aplicada; efectos no repetidos';
         END IF;
-
-        SELECT 100 AS _result, 'Compra ya aplicada; efectos no repetidos' AS msg,
-               p_id_documento AS documento, v_request_id AS request_id,
-               v_revision AS revision;
         LEAVE main_block;
     END IF;
 
@@ -177,8 +141,8 @@ main_block: BEGIN
         id_documento, revision, request_id, content_hash, estado,
         id_usuario, fecha_aplicacion
     ) VALUES (
-        p_id_documento, v_revision, v_request_id, v_hash, 'APLICADA',
-        p_usuario, NOW()
+        p_id_documento, v_revision, v_request_id, v_hash, 'PENDIENTE',
+        p_usuario, NULL
     );
 
     CALL sp_generar_movimientos_cuenta_inventario_compra(p_id_documento);
@@ -191,9 +155,7 @@ main_block: BEGIN
       AND revision = v_revision
       AND request_id = v_request_id;
 
-    SELECT 100 AS _result, 'Compra aplicada de forma idempotente' AS msg,
-           p_id_documento AS documento, v_request_id AS request_id,
-           v_revision AS revision;
-END main_block;
-END$$
+    SET p_result = 100;
+    SET p_message = 'Compra aplicada de forma idempotente';
+END main_block$$
 DELIMITER ;

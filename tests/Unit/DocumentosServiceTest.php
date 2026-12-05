@@ -154,6 +154,8 @@ class DocumentosRepositoryStub extends DocumentosRepository
         int $revision,
         int $userId
     ): void {}
+    public function getPurchaseApplication(int $documentId): ?array { return null; }
+    public function getPurchaseApplicationByRequestId(string $requestId): ?array { return null; }
 }
 
 class DocumentosServiceTest

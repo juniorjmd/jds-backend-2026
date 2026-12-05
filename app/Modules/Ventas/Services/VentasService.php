@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Modules\Ventas\Services;
 
 use App\Core\Http\Request;
+use App\Modules\Compras\Support\PurchaseContentCanonicalizer;
 use App\Modules\Ventas\Repositories\VentasRepository;
 
 class VentasService
@@ -54,14 +55,64 @@ class VentasService
                 throw new \RuntimeException('El documento enviado no existe', 404);
             }
 
-            $repository->replaceDocumentPayments($documentOrder, $payments);
-            $contentHash = $this->buildPurchaseContentHash(
-                $repository->getPurchaseIdempotencyPayload($documentOrder),
+            $payload = $repository->getPurchaseIdempotencyPayload($documentOrder);
+            $contentHash = PurchaseContentCanonicalizer::hash(
+                $payload['document'] ?? [],
+                $payload['lines'] ?? [],
                 $payments
             );
             $requestId = $this->normalizeRequestId($requestId);
             $authResult = $this->authContext->resolve($this->request);
             $userId = (int) ($authResult['compact_user']['id'] ?? $authResult['user_id'] ?? 0);
+
+            $existingByRequest = $repository->getPurchaseApplicationByRequestId($requestId);
+            if ($existingByRequest !== null) {
+                if ((int) ($existingByRequest['id_documento'] ?? 0) !== $documentOrder
+                    || (string) ($existingByRequest['content_hash'] ?? '') !== $contentHash) {
+                    throw new \RuntimeException('El request_id ya fue usado con otro documento o contenido', 409);
+                }
+                if (($existingByRequest['estado'] ?? '') === 'APLICADA') {
+                    $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+                    $repository->commitTransaction();
+                    return $this->buildLegacyDocumentResponse($documentoFinal, [
+                        'orden_documento' => $documentOrder,
+                        'tipo_operacion' => 'compra_credito',
+                        'pagos_registrados' => $summary['count'],
+                        'valor_total_pagado' => $summary['total'],
+                        'num_cuotas' => $installments,
+                        'num_dias_cuotas' => $installmentDays,
+                        'request_id' => $requestId,
+                        'content_hash' => $contentHash,
+                        'idempotente' => true,
+                    ]);
+                }
+                if (($existingByRequest['estado'] ?? '') === 'REVERSADA') {
+                    throw new \RuntimeException('La solicitud fue reversada; inicie una revisión nueva', 409);
+                }
+            }
+
+            $existingByDocument = $repository->getPurchaseApplication($documentOrder);
+            if ($existingByDocument !== null
+                && ($existingByDocument['estado'] ?? '') === 'APLICADA') {
+                if ((string) ($existingByDocument['content_hash'] ?? '') !== $contentHash) {
+                    throw new \RuntimeException('La compra ya fue aplicada con contenido distinto', 409);
+                }
+                $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+                $repository->commitTransaction();
+                return $this->buildLegacyDocumentResponse($documentoFinal, [
+                    'orden_documento' => $documentOrder,
+                    'tipo_operacion' => 'compra_credito',
+                    'pagos_registrados' => $summary['count'],
+                    'valor_total_pagado' => $summary['total'],
+                    'num_cuotas' => $installments,
+                    'num_dias_cuotas' => $installmentDays,
+                    'request_id' => $requestId,
+                    'content_hash' => $contentHash,
+                    'idempotente' => true,
+                ]);
+            }
+
+            $repository->replaceDocumentPayments($documentOrder, $payments);
             $repository->setPurchaseApplicationContext(
                 $documentOrder,
                 $requestId,
@@ -435,39 +486,6 @@ class VentasService
             throw new \RuntimeException('El identificador de solicitud excede 128 caracteres', 422);
         }
         return $requestId;
-    }
-
-    private function buildPurchaseContentHash(array $payload, array $payments): string
-    {
-        $canonicalPayments = array_map(static function (array $payment): array {
-            ksort($payment);
-            return $payment;
-        }, array_values(array_filter($payments, static fn (mixed $item): bool => is_array($item))));
-        usort($canonicalPayments, static function (array $left, array $right): int {
-            return strcmp(
-                json_encode($left, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-                json_encode($right, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
-            );
-        });
-
-        $lines = array_values($payload['lines'] ?? []);
-        foreach ($lines as &$line) {
-            ksort($line);
-        }
-        unset($line);
-        $document = $payload['document'] ?? [];
-        ksort($document);
-
-        $canonical = [
-            'document' => $document,
-            'lines' => $lines,
-            'payments' => $canonicalPayments,
-        ];
-
-        return hash(
-            'sha256',
-            json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
-        );
     }
 
     private function buildLegacyDocumentResponse(array $documentoFinal, array $summary): array

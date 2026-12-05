@@ -45,3 +45,13 @@ Importante:
 
 Estos scripts no se han ejecutado. El bloque C de reversión/reaplicación
 permanece limitado hasta contar con una política contable aprobada.
+
+## Fase 3.3.1 - ejecutor controlado
+
+- `2026-12-04_compra_ejecutor.php` valida el entorno, identidad, tablas,
+  motores, privilegios y estado previo antes de enviar los scripts SQL.
+- Ejecuta la migración y el trigger únicamente sobre
+  `jds_carwash_test:3307` con `jds_phase3_test@127.0.0.1`.
+- No modifica `jds_carwash`.
+- El procedimiento instalado no devuelve result sets desde el trigger y utiliza
+  parámetros OUT.

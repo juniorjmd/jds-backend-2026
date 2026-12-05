@@ -76,6 +76,10 @@ class VentasRepositoryStub extends VentasRepository
     {
         return $this->purchaseApplication;
     }
+    public function getPurchaseApplicationByRequestId(string $requestId): ?array
+    {
+        return null;
+    }
     public function setPurchaseApplicationContext(
         int $documentOrder,
         string $requestId,

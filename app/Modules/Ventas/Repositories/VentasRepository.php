@@ -72,6 +72,18 @@ class VentasRepository extends BaseRepository
         );
     }
 
+    public function getPurchaseApplicationByRequestId(string $requestId): ?array
+    {
+        return $this->fetchOne(
+            'SELECT id, id_documento, revision, request_id, content_hash, estado,
+                    id_usuario, fecha_aplicacion, fecha_reversion
+             FROM documentos_compra_aplicaciones
+             WHERE request_id = :request_id
+             LIMIT 1',
+            ['request_id' => $requestId]
+        );
+    }
+
     public function setPurchaseApplicationContext(
         int $documentOrder,
         string $requestId,

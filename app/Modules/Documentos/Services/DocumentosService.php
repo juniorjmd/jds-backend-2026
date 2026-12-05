@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Modules\Documentos\Services;
 
 use App\Core\Http\Request;
+use App\Modules\Compras\Support\PurchaseContentCanonicalizer;
 use App\Modules\Documentos\Repositories\DocumentosRepository;
 
 class DocumentosService
@@ -725,10 +726,50 @@ class DocumentosService
             if ($isPurchase) {
                 $payload = $repository->getPurchaseIdempotencyPayload($documentId);
                 $payments = $repository->getDocumentPayments($documentId);
-                $contentHash = $this->buildPurchaseContentHash($payload, $payments);
+                $contentHash = PurchaseContentCanonicalizer::hash(
+                    $payload['document'] ?? [],
+                    $payload['lines'] ?? [],
+                    $payments
+                );
                 $requestId = $this->normalizePurchaseRequestId($requestId);
                 $userId = $this->requireAuthenticatedUserId();
                 $repository->lockDocumentForUpdate($documentId);
+
+                $existingByRequest = $repository->getPurchaseApplicationByRequestId($requestId);
+                if ($existingByRequest !== null) {
+                    if ((int) ($existingByRequest['id_documento'] ?? 0) !== $documentId
+                        || (string) ($existingByRequest['content_hash'] ?? '') !== $contentHash) {
+                        throw new \RuntimeException('El request_id ya fue usado con otro documento o contenido', 409);
+                    }
+                    if (($existingByRequest['estado'] ?? '') === 'APLICADA') {
+                        $documentoFinal = $this->fetchDocumentObject($documentId);
+                        $repository->commitTransaction();
+                        return $this->buildDocumentActionResponse(
+                            'Documento de compra ya aplicado',
+                            $documentId,
+                            $documentoFinal
+                        );
+                    }
+                    if (($existingByRequest['estado'] ?? '') === 'REVERSADA') {
+                        throw new \RuntimeException('La solicitud fue reversada; inicie una revisión nueva', 409);
+                    }
+                }
+
+                $existingByDocument = $repository->getPurchaseApplication($documentId);
+                if ($existingByDocument !== null
+                    && ($existingByDocument['estado'] ?? '') === 'APLICADA') {
+                    if ((string) ($existingByDocument['content_hash'] ?? '') !== $contentHash) {
+                        throw new \RuntimeException('La compra ya fue aplicada con contenido distinto', 409);
+                    }
+                    $documentoFinal = $this->fetchDocumentObject($documentId);
+                    $repository->commitTransaction();
+                    return $this->buildDocumentActionResponse(
+                        'Documento de compra ya aplicado',
+                        $documentId,
+                        $documentoFinal
+                    );
+                }
+
                 $repository->setPurchaseApplicationContext(
                     $documentId,
                     $requestId,
@@ -1109,43 +1150,6 @@ class DocumentosService
             throw new \RuntimeException('El identificador de solicitud excede 128 caracteres', 422);
         }
         return $requestId;
-    }
-
-    private function buildPurchaseContentHash(array $payload, array $payments): string
-    {
-        $canonicalPayments = array_values(array_filter(
-            $payments,
-            static fn (mixed $item): bool => is_array($item)
-        ));
-        foreach ($canonicalPayments as &$payment) {
-            ksort($payment);
-        }
-        unset($payment);
-        usort($canonicalPayments, static function (array $left, array $right): int {
-            return strcmp(
-                json_encode($left, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-                json_encode($right, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
-            );
-        });
-
-        $lines = array_values($payload['lines'] ?? []);
-        foreach ($lines as &$line) {
-            ksort($line);
-        }
-        unset($line);
-        $document = $payload['document'] ?? [];
-        ksort($document);
-
-        $canonical = [
-            'document' => $document,
-            'lines' => $lines,
-            'payments' => $canonicalPayments,
-        ];
-
-        return hash(
-            'sha256',
-            json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
-        );
     }
 
     private function hasSummaryHourRange(): bool
