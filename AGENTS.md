@@ -171,3 +171,9 @@ Una migración de módulo se considera terminada solo si:
   coordinación funcional cuando cambien contratos y verificar el commit remoto.
 - No hacer merges, force push, despliegues, reescritura de historial ni cambios
   sobre bases operativas salvo autorización específica posterior.
+
+## Política de pruebas de aceptación WAMP
+
+Las pruebas de aceptación de la aplicación deben seguir la política canónica
+publicada en [jds-docs-2026/AGENTS.md](https://github.com/juniorjmd/jds-docs-2026/blob/main/AGENTS.md#pruebas-de-aceptación-wamp).
+No duplicar aquí sus reglas.
