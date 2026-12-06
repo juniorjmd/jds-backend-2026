@@ -257,6 +257,10 @@ class DocumentosController
 
     private function resolveStatus(\Throwable $e): int
     {
+        if ((string) $e->getCode() === '45000') {
+            return 409;
+        }
+
         $status = (int) $e->getCode();
         return $status >= 400 && $status <= 599 ? $status : 400;
     }

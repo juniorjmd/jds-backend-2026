@@ -49,6 +49,8 @@ final class LegacyCrudRepository extends BaseRepository
             throw new RuntimeException('No se enviaron datos para insertar');
         }
 
+        $this->assertPurchaseDocumentWritable($table, $data, []);
+
         $columns = array_keys($data);
         $quotedColumns = array_map(fn (string $column) => $this->quoteIdentifier($column), $columns);
         $placeholders = array_map(fn (string $column) => ':' . $column, $columns);
@@ -79,6 +81,8 @@ final class LegacyCrudRepository extends BaseRepository
             throw new RuntimeException('No se enviaron datos para actualizar');
         }
 
+        $this->assertPurchaseDocumentWritable($table, $data, $where);
+
         [$whereSql, $params] = $this->buildWhereClause($where, 'w_');
         if ($whereSql === '') {
             throw new RuntimeException('No se permite actualizar sin condiciones');
@@ -108,6 +112,8 @@ final class LegacyCrudRepository extends BaseRepository
 
     public function delete(string $table, array $where): array
     {
+        $this->assertPurchaseDocumentWritable($table, [], $where);
+
         [$whereSql, $params] = $this->buildWhereClause($where, 'w_');
         if ($whereSql === '') {
             throw new RuntimeException('No se permite eliminar sin condiciones');
@@ -125,6 +131,64 @@ final class LegacyCrudRepository extends BaseRepository
         return [
             'affected' => $stmt->rowCount(),
         ];
+    }
+
+    private function assertPurchaseDocumentWritable(string $table, array $data, array $where): void
+    {
+        $table = strtolower(trim($table, " \t\n\r\0\x0B`"));
+        if (!in_array($table, ['documentos', 'documentos_listado_productos', 'documentos_pagos'], true)) {
+            return;
+        }
+
+        $documentOrder = (int) ($data['orden'] ?? $data['idDocumento'] ?? 0);
+        foreach ($where as $condition) {
+            if (!is_array($condition)) {
+                continue;
+            }
+
+            $column = strtolower((string) ($condition['columna'] ?? $condition['column'] ?? ''));
+            $value = (int) ($condition['dato'] ?? $condition['value'] ?? 0);
+            if ($value <= 0) {
+                continue;
+            }
+
+            if (($table === 'documentos' && $column === 'orden')
+                || ($table !== 'documentos' && in_array($column, ['orden', 'iddocumento'], true))) {
+                $documentOrder = $value;
+                break;
+            }
+
+            if ($table !== 'documentos' && $column === 'id') {
+                $row = $this->fetchOne(
+                    match ($table) {
+                        'documentos_listado_productos' => 'SELECT orden FROM documentos_listado_productos WHERE id = :id LIMIT 1',
+                        'documentos_pagos' => 'SELECT idDocumento AS orden FROM documentos_pagos WHERE id = :id LIMIT 1',
+                    },
+                    ['id' => $value]
+                );
+                $documentOrder = (int) ($row['orden'] ?? 0);
+                break;
+            }
+        }
+
+        if ($documentOrder <= 0) {
+            return;
+        }
+
+        $application = $this->fetchOne(
+            "SELECT id
+             FROM documentos_compra_aplicaciones
+             WHERE id_documento = :documento AND estado = 'APLICADA'
+             LIMIT 1",
+            ['documento' => $documentOrder]
+        );
+
+        if ($application !== null) {
+            throw new RuntimeException(
+                'La compra ya fue aplicada. La edición requiere una reversión y reaplicación autorizada.',
+                409
+            );
+        }
     }
 
     public function executeProcedure(string $procedure, array $params = []): array

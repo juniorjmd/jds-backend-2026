@@ -154,6 +154,7 @@ $originalTriggerSql = is_array($originalTrigger)
 
 $migrationFile = $base . DIRECTORY_SEPARATOR . '2026-12-04_compra_idempotencia_migracion.sql';
 $triggerFile = $base . DIRECTORY_SEPARATOR . '2026-12-04_compra_trigger_idempotente.sql';
+$purchaseGuardFile = $base . DIRECTORY_SEPARATOR . '2026-12-06_compra_edicion_segura.sql';
 
 $migration = phase33RunSql($mariadb, $database, $migrationFile);
 if ($migration['exit'] !== 0) {
@@ -172,6 +173,23 @@ if ($trigger['exit'] !== 0) {
         }
     }
     phase33Fail('trigger migration failed: ' . trim($trigger['stderr']));
+}
+
+$purchaseGuard = phase33RunSql($mariadb, $database, $purchaseGuardFile);
+if ($purchaseGuard['exit'] !== 0) {
+    foreach ([
+        'documentos_compra_guard_before_update',
+        'documentos_compra_guard_before_delete',
+        'compra_linea_guard_before_insert',
+        'compra_linea_guard_before_update',
+        'compra_linea_guard_before_delete',
+        'compra_pago_guard_before_insert',
+        'compra_pago_guard_before_update',
+        'compra_pago_guard_before_delete',
+    ] as $triggerName) {
+        $pdo->exec('DROP TRIGGER IF EXISTS `' . $triggerName . '`');
+    }
+    phase33Fail('purchase edit guard migration failed: ' . trim($purchaseGuard['stderr']));
 }
 
 $applicationTable = $pdo->prepare(
@@ -205,6 +223,25 @@ $triggerRow = $pdo->prepare(
 $triggerRow->execute();
 if ((int) ($triggerRow->fetch()['c'] ?? 0) !== 1) {
     phase33Fail('documents trigger was not installed');
+}
+
+$purchaseGuardCount = $pdo->query(
+    "SELECT COUNT(*) c
+     FROM information_schema.TRIGGERS
+     WHERE TRIGGER_SCHEMA = DATABASE()
+       AND TRIGGER_NAME IN (
+           'documentos_compra_guard_before_update',
+           'documentos_compra_guard_before_delete',
+           'compra_linea_guard_before_insert',
+           'compra_linea_guard_before_update',
+           'compra_linea_guard_before_delete',
+           'compra_pago_guard_before_insert',
+           'compra_pago_guard_before_update',
+           'compra_pago_guard_before_delete'
+       )"
+)->fetch();
+if ((int) ($purchaseGuardCount['c'] ?? 0) !== 8) {
+    phase33Fail('purchase edit guard triggers were not all installed');
 }
 
 $tableEngine = $pdo->query(

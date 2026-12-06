@@ -31,7 +31,7 @@ class VentasController
 
             $this->sendLegacyPayload($result);
         } catch (\Throwable $e) {
-            $this->sendLegacyError($e);
+            $this->sendPurchaseLegacyError($e);
         }
     }
 
@@ -52,7 +52,7 @@ class VentasController
 
             $this->sendLegacyPayload($result);
         } catch (\Throwable $e) {
-            $this->sendLegacyError($e);
+            $this->sendPurchaseLegacyError($e);
         }
     }
 
@@ -140,6 +140,25 @@ class VentasController
     {
         (new Response())
             ->status(200)
+            ->json([
+                'error' => $e->getMessage(),
+                'msg' => $e->getMessage(),
+                'numdata' => 0,
+                'data' => [],
+            ])
+            ->send();
+    }
+
+    private function sendPurchaseLegacyError(\Throwable $e): void
+    {
+        $errorCode = (string) $e->getCode();
+        $httpStatus = $errorCode === '45000' ? 409 : (int) $errorCode;
+        if ($httpStatus < 400 || $httpStatus >= 500) {
+            $httpStatus = 200;
+        }
+
+        (new Response())
+            ->status($httpStatus)
             ->json([
                 'error' => $e->getMessage(),
                 'msg' => $e->getMessage(),

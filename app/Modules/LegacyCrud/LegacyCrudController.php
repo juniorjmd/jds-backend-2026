@@ -43,7 +43,7 @@ final class LegacyCrudController
         try {
             Response::ok($this->service->insert());
         } catch (\Throwable $e) {
-            Response::fail('DATABASE_GENERIC_CONTRUCT_INSERT_ERROR', $e->getMessage(), 400);
+            Response::fail('DATABASE_GENERIC_CONTRUCT_INSERT_ERROR', $e->getMessage(), $this->errorStatus($e));
         }
     }
 
@@ -52,7 +52,7 @@ final class LegacyCrudController
         try {
             Response::ok($this->service->update());
         } catch (\Throwable $e) {
-            Response::fail('DATABASE_GENERIC_CONTRUCT_UPDATE_ERROR', $e->getMessage(), 400);
+            Response::fail('DATABASE_GENERIC_CONTRUCT_UPDATE_ERROR', $e->getMessage(), $this->errorStatus($e));
         }
     }
 
@@ -61,7 +61,7 @@ final class LegacyCrudController
         try {
             Response::ok($this->service->delete());
         } catch (\Throwable $e) {
-            Response::fail('DATABASE_GENERIC_CONTRUCT_DELETE_ERROR', $e->getMessage(), 400);
+            Response::fail('DATABASE_GENERIC_CONTRUCT_DELETE_ERROR', $e->getMessage(), $this->errorStatus($e));
         }
     }
 
@@ -70,7 +70,7 @@ final class LegacyCrudController
         try {
             Response::ok($this->service->procedure());
         } catch (\Throwable $e) {
-            Response::fail('DATABASE_GENERIC_CONTRUCT_PROCEDURE_ERROR', $e->getMessage(), 400);
+            Response::fail('DATABASE_GENERIC_CONTRUCT_PROCEDURE_ERROR', $e->getMessage(), $this->errorStatus($e));
         }
     }
 
@@ -79,7 +79,7 @@ final class LegacyCrudController
         try {
             Response::ok($this->service->insertSelect());
         } catch (\Throwable $e) {
-            Response::fail('DATABASE_GENERIC_CONTRUCT_INSERT_SELECT_ERROR', $e->getMessage(), 400);
+            Response::fail('DATABASE_GENERIC_CONTRUCT_INSERT_SELECT_ERROR', $e->getMessage(), $this->errorStatus($e));
         }
     }
 
@@ -117,5 +117,15 @@ final class LegacyCrudController
         } catch (\Throwable $e) {
             Response::fail('BUSCAR_STOCK_LOCATION_ERROR', $e->getMessage(), 400);
         }
+    }
+
+    private function errorStatus(\Throwable $e): int
+    {
+        if ((string) $e->getCode() === '45000') {
+            return 409;
+        }
+
+        $status = (int) $e->getCode();
+        return $status >= 400 && $status < 500 ? $status : 400;
     }
 }
