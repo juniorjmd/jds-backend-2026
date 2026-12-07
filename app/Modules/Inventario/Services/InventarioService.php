@@ -10,13 +10,13 @@ class InventarioService
 {
     private Request $request;
     private $authContext;
-    private $repository;
+    private InventarioRepository $repository;
 
-    public function __construct(Request $request, $authContext, $repository = null)
+    public function __construct(Request $request, $authContext, InventarioRepository $repository)
     {
         $this->request = $request;
         $this->authContext = $authContext;
-        $this->repository = $repository ?? new InventarioRepository();
+        $this->repository = $repository;
     }
 
     public function recordStockMove(

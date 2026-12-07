@@ -34,6 +34,7 @@ final class Request
     public function headers(): array { return $this->headers; }
     public function body(): array { return $this->body; }
     public function query(): array { return $this->query; }
+    public function serverValue(string $key, mixed $default = null): mixed { return $this->server[$key] ?? $default; }
 
     public function action(): ?string
     {

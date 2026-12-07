@@ -1,37 +1,33 @@
 <?php
 declare(strict_types=1);
 
-$requiredEnvironment = [
-    'PHASE31_TEST_DB_HOST',
-    'PHASE31_TEST_DB_PORT',
-    'PHASE31_TEST_DB_NAME',
-    'PHASE31_TEST_DB_USER',
-    'PHASE31_TEST_DB_PASSWORD',
-    'PHASE31_API_BASE_URL',
-];
+use App\Core\Database\ConnectionFactory;
+use App\Core\Http\Request;
+use App\Core\Tenancy\TenantRegistry;
+use App\Core\Tenancy\TenantResolver;
 
-foreach ($requiredEnvironment as $name) {
-    if (getenv($name) === false || getenv($name) === '') {
-        echo "SKIP: Fase 3.1 API integration test requires explicit local test environment variables.\n";
-        exit(0);
-    }
-}
+require_once __DIR__ . '/../../vendor/autoload.php';
 
-if (getenv('PHASE31_TEST_DB_HOST') !== '127.0.0.1'
-    || getenv('PHASE31_TEST_DB_PORT') !== '3307'
-    || getenv('PHASE31_TEST_DB_NAME') !== 'jds_carwash_test'
-    || getenv('PHASE31_TEST_DB_USER') !== 'jds_phase3_test') {
-    fwrite(STDERR, "FAIL: refusing to run outside the isolated jds_carwash_test database.\n");
+$dotenv = Dotenv\Dotenv::createImmutable(dirname(__DIR__, 2));
+$dotenv->safeLoad();
+
+$registry = TenantRegistry::fromEnvironment();
+$functionalTenant = $registry->find('empresa-funcional');
+if ($functionalTenant === null
+    || $functionalTenant->databaseHost() !== '127.0.0.1'
+    || $functionalTenant->databasePort() !== 3307
+    || $functionalTenant->databaseName() !== 'jds_carwash_test') {
+    fwrite(STDERR, "FAIL: refusing to run outside the isolated functional QA tenant.\n");
     exit(1);
 }
 
-$apiUrl = rtrim((string) getenv('PHASE31_API_BASE_URL'), '/');
+$apiUrl = 'http://jds-carwash.test:8081';
 $apiParts = parse_url($apiUrl);
 if (($apiParts['scheme'] ?? '') !== 'http'
-    || ($apiParts['host'] ?? '') !== '127.0.0.1'
-    || (int) ($apiParts['port'] ?? 0) !== 8098
+    || ($apiParts['host'] ?? '') !== 'jds-carwash.test'
+    || (int) ($apiParts['port'] ?? 0) !== 8081
     || ($apiParts['path'] ?? '') !== '') {
-    fwrite(STDERR, "FAIL: API base URL must be http://127.0.0.1:8098.\n");
+    fwrite(STDERR, "FAIL: API base URL must be the functional WAMP QA VirtualHost.\n");
     exit(1);
 }
 
@@ -53,9 +49,45 @@ function phase31Uuid(): string
         . substr($hex, 12, 4) . '-' . substr($hex, 16, 4) . '-' . substr($hex, 20);
 }
 
+function phase31VerifyWampApi(string $baseUrl): void
+{
+    $handle = curl_init($baseUrl . '/api/');
+    if ($handle === false) {
+        throw new RuntimeException('Could not initialize the WAMP API preflight.');
+    }
+
+    curl_setopt_array($handle, [
+        CURLOPT_POST => true,
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Origin: http://jds-carwash.test:8081',
+        ],
+        CURLOPT_POSTFIELDS => json_encode(['action' => 'PING'], JSON_THROW_ON_ERROR),
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 3,
+        CURLOPT_TIMEOUT => 10,
+    ]);
+
+    $body = curl_exec($handle);
+    $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+    curl_close($handle);
+
+    if (!is_string($body)) {
+        throw new RuntimeException('The WAMP API preflight request failed.');
+    }
+
+    $response = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+    if ($status !== 200 || ($response['data']['pong'] ?? false) !== true) {
+        throw new RuntimeException('The WAMP API preflight did not return the expected tenant-safe ping.');
+    }
+}
+
 function phase31ApiRequest(string $baseUrl, string $method, array $payload, ?string $token): array
 {
-    $headers = ['Content-Type: application/json'];
+    $headers = [
+        'Content-Type: application/json',
+        'Origin: http://jds-carwash.test:8081',
+    ];
     if ($token !== null) {
         $headers[] = 'Authorization: Bearer ' . $token;
     }
@@ -287,17 +319,24 @@ $testFailure = null;
 $prefix = 'P31' . strtoupper(substr(bin2hex(random_bytes(6)), 0, 7));
 
 try {
-    $dsn = 'mysql:host=127.0.0.1;port=3307;dbname=jds_carwash_test;charset=utf8mb4';
-    $db = new PDO($dsn, (string) getenv('PHASE31_TEST_DB_USER'), (string) getenv('PHASE31_TEST_DB_PASSWORD'), [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-        PDO::ATTR_EMULATE_PREPARES => false,
-    ]);
-    $identity = $db->query('SELECT DATABASE() AS db, @@port AS port')->fetch();
+    $request = new Request(
+        'GET',
+        ['host' => 'jds-carwash.test:8081'],
+        [],
+        [],
+        ['SOFDLA_TENANT_ID' => 'empresa-funcional']
+    );
+    $resolvedTenant = (new TenantResolver($registry))->resolve($request);
+    $tenantContext = (new ConnectionFactory())->connect($resolvedTenant);
+    $db = $tenantContext->connection();
+    $identity = $db->query('SELECT DATABASE() AS db, @@port AS port, CURRENT_USER() AS account_name')->fetch();
     phase31Assert(
-        $identity['db'] === 'jds_carwash_test' && (int) $identity['port'] === 3307,
+        $identity['db'] === 'jds_carwash_test'
+            && (int) $identity['port'] === 3307
+            && str_starts_with((string) $identity['account_name'], $functionalTenant->databaseUsername() . '@'),
         'Database identity preflight failed.'
     );
+    phase31VerifyWampApi($apiUrl);
 
     $db->beginTransaction();
     $activeState = $db->query("SELECT id FROM estado_registro WHERE estado = 'A' ORDER BY id LIMIT 1")->fetchColumn();

@@ -43,7 +43,7 @@ class DatosInicialesServiceTest
             };
 
             $service = new DatosInicialesService($repository);
-            $result = $service->getPrincipalBranchData();
+            $result = $service->getPrincipalBranchData(true);
 
             if (($result['branches'][0]['nombre'] ?? '') !== 'Principal') {
                 throw new \Exception('Unexpected branch name');
@@ -174,7 +174,7 @@ class DatosInicialesServiceTest
             };
 
             $service = new DatosInicialesService($repository);
-            $service->getPrincipalBranchData();
+            $service->getPrincipalBranchData(true);
             throw new \Exception('Expected exception was not thrown');
         } catch (\Throwable $e) {
             if ($e->getMessage() !== 'Error de datos, No existen valores iniciales para consultar') {

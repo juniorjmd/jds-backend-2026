@@ -8,26 +8,39 @@ use App\Modules\Auth\Repositories\AuthRepository;
 
 final class AuthContext
 {
+    private ?array $authenticatedContext = null;
+
     public function __construct(
-        private ?AuthRepository $repository = null
-    ) {
-        $this->repository ??= new AuthRepository();
+        private AuthRepository $repository
+    ) {}
+
+    public function hasToken(Request $request): bool
+    {
+        return $this->resolveToken($request) !== null;
     }
 
-    public function resolve(
-        Request $request,
-        bool $useRequestInvoker = true,
-        ?string $requiredResource = null
-    ): array
+    public function authenticateSession(Request $request): array
     {
         $token = $this->resolveToken($request);
 
         if ($token === null) {
             return $this->fail(
-                'VALIDATION_ERROR',
-                'Debe enviar key_registro o un bearer token',
-                422
+                'AUTHENTICATION_REQUIRED',
+                'Debe enviar una credencial de sesión válida',
+                401
             );
+        }
+
+        if ($this->authenticatedContext !== null) {
+            if (!hash_equals($this->authenticatedContext['token'], $token)) {
+                return $this->fail(
+                    'AUTHENTICATION_CONTEXT_MISMATCH',
+                    'La credencial de sesión no coincide con el contexto autenticado',
+                    401
+                );
+            }
+
+            return $this->authenticatedContext;
         }
 
         $session = $this->repository->findSessionByToken($token);
@@ -42,7 +55,7 @@ final class AuthContext
         if (($session['estado'] ?? null) !== 'A') {
             return $this->fail(
                 'SESSION_EXPIRED',
-                'La session ha expirado.',
+                'La sesión ha expirado',
                 401
             );
         }
@@ -60,10 +73,41 @@ final class AuthContext
         if ($user === null) {
             return $this->fail(
                 'USER_NOT_FOUND',
-                'Usuario no existe en la base de datos',
-                404
+                'La sesión no tiene un usuario válido asociado',
+                401
             );
         }
+
+        $this->authenticatedContext = [
+            'success' => true,
+            'status' => 200,
+            'token' => $token,
+            'session' => $session,
+            'user' => $user,
+        ];
+
+        return $this->authenticatedContext;
+    }
+
+    public function isAuthenticated(): bool
+    {
+        return $this->authenticatedContext !== null;
+    }
+
+    public function resolve(
+        Request $request,
+        bool $useRequestInvoker = true,
+        ?string $requiredResource = null
+    ): array
+    {
+        $authenticatedContext = $this->authenticateSession($request);
+        if (($authenticatedContext['success'] ?? false) === false) {
+            return $authenticatedContext;
+        }
+
+        $token = $authenticatedContext['token'];
+        $session = $authenticatedContext['session'];
+        $user = $authenticatedContext['user'];
 
         $invoker = $useRequestInvoker
             ? trim((string) $request->input('invoker', ''))

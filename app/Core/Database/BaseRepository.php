@@ -3,23 +3,29 @@ declare(strict_types=1);
 
 namespace App\Core\Database;
 
+use App\Core\Tenancy\TenantContext;
+use LogicException;
 use PDO;
 use PDOStatement;
 use Throwable;
 
 abstract class BaseRepository
 {
-    protected PDO $db;
+    protected ?PDO $db = null;
+    private ?string $tenantId = null;
 
-    public function __construct()
+    public function __construct(?TenantContext $context = null)
     {
-        $this->db = Connection::get();
+        if ($context !== null) {
+            $this->db = $context->connection();
+            $this->tenantId = $context->tenantId();
+        }
     }
 
     protected function prepare(string $sql): PDOStatement
     {
         try {
-            return $this->db->prepare($sql);
+            return $this->connection()->prepare($sql);
         } catch (Throwable $e) {
             $this->logDatabaseFailure('prepare', $sql, [], $e);
             throw $e;
@@ -83,63 +89,76 @@ abstract class BaseRepository
 
     protected function beginTransaction(): bool
     {
-        return $this->db->beginTransaction();
+        return $this->connection()->beginTransaction();
     }
 
     protected function commit(): bool
     {
-        return $this->db->commit();
+        return $this->connection()->commit();
     }
 
     protected function rollBack(): bool
     {
-        return $this->db->rollBack();
+        return $this->connection()->rollBack();
     }
 
     private function logDatabaseFailure(string $operation, string $sql, array $params, Throwable $e): void
     {
-        $logDirectory = dirname(__DIR__, 3) . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'logs';
+        if ($this->tenantId === null) {
+            error_log('Database operation attempted without tenant context');
+            return;
+        }
+
+        $logDirectory = dirname(__DIR__, 3)
+            . DIRECTORY_SEPARATOR . 'storage'
+            . DIRECTORY_SEPARATOR . 'logs'
+            . DIRECTORY_SEPARATOR . $this->tenantId;
         $logFile = $logDirectory . DIRECTORY_SEPARATOR . 'database.log';
 
-        if (!is_dir($logDirectory)) {
-            @mkdir($logDirectory, 0777, true);
+        if (!is_dir($logDirectory) && !mkdir($logDirectory, 0700, true) && !is_dir($logDirectory)) {
+            error_log('Could not create tenant database log directory');
+            return;
         }
 
         $payload = [
             'timestamp' => date('Y-m-d H:i:s'),
             'operation' => $operation,
             'repository' => static::class,
-            'sql' => $sql,
-            'params' => $this->normalizeParamsForLog($params),
+            'sql_sha256' => hash('sha256', $sql),
+            'parameter_types' => $this->parameterTypesForLog($params),
             'error' => [
-                'message' => $e->getMessage(),
+                'type' => get_class($e),
                 'code' => $e->getCode(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
             ],
         ];
 
-        @file_put_contents(
+        $written = file_put_contents(
             $logFile,
-            json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL,
-            FILE_APPEND
+            json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . PHP_EOL,
+            FILE_APPEND | LOCK_EX
         );
+        if ($written === false) {
+            error_log('Could not write tenant database log');
+        }
     }
 
-    private function normalizeParamsForLog(array $params): array
+    private function parameterTypesForLog(array $params): array
     {
         $normalized = [];
 
         foreach ($params as $key => $value) {
-            if (is_scalar($value) || $value === null) {
-                $normalized[$key] = $value;
-                continue;
-            }
-
-            $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            $normalized[$key] = $encoded !== false ? $encoded : gettype($value);
+            $normalized[$key] = get_debug_type($value);
         }
 
         return $normalized;
+    }
+
+    protected function connection(): PDO
+    {
+        if ($this->db === null) {
+            throw new LogicException('A resolved tenant context is required for database access');
+        }
+
+        return $this->db;
     }
 }

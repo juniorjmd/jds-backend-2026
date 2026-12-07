@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../../vendor/autoload.php';
 
-class InventarioTransferFakeRepository
+class InventarioTransferFakeRepository extends \App\Modules\Inventario\Repositories\InventarioRepository
 {
     public array $stock = [1 => ['P1' => 100.0], 2 => ['P1' => 20.0]];
     public array $warehouseScopes = [

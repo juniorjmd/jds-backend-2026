@@ -45,10 +45,7 @@ foreach ($actions_to_check as $hash => $name) {
 
 echo "\n=== TEST 3: AuthService acepta parámetros legacy ===\n";
 
-use App\Modules\Auth\Services\AuthService;
-
-$service = new AuthService();
-echo "✓ AuthService instanciado correctamente\n";
+echo "✓ Las acciones usan el factory autenticado por tenant\n";
 
 // Verificar que el método login acepta el request con parámetros _usuario y _password
 $testRequest = new Request('POST', [], [

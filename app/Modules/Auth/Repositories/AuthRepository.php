@@ -24,7 +24,7 @@ final class AuthRepository extends BaseRepository
 
     public function rollbackTransaction(): void
     {
-        if ($this->db->inTransaction()) {
+        if ($this->connection()->inTransaction()) {
             $this->rollBack();
         }
     }

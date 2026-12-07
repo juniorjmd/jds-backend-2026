@@ -63,7 +63,7 @@ class InventarioServiceTest
 
     private function createFakeRepository(): object
     {
-        return new class {
+        return new class extends \App\Modules\Inventario\Repositories\InventarioRepository {
             public array $savedPrechartRows = [];
 
             public function getCategories(): array

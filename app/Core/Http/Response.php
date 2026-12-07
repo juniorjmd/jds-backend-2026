@@ -68,10 +68,9 @@ class Response
 
     private static function cors(): void
     {
-        // Mínimo (luego lo hacemos configurable por config/cors.php)
-        header('Access-Control-Allow-Origin: *');
         header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
         header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Session-Token');
+        header('Vary: Origin');
     }
 
     // Instance methods for chaining

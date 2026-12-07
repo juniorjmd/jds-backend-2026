@@ -205,7 +205,7 @@ class DocumentosServiceTest
         return new DocumentosService(
             new Request('POST', [], [], [], []),
             new DocumentosServiceAuthContextStub($success),
-            $repository
+            $repository ?? new DocumentosRepositoryStub()
         );
     }
 

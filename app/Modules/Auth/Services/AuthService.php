@@ -4,18 +4,17 @@ declare(strict_types=1);
 namespace App\Modules\Auth\Services;
 
 use App\Core\Http\Request;
+use App\Core\Tenancy\TenantContext;
 use App\Modules\Auth\AuthContext;
 use App\Modules\Auth\Repositories\AuthRepository;
 
 final class AuthService
 {
     public function __construct(
-        private ?AuthRepository $repository = null,
-        private ?AuthContext $authContext = null
-    ) {
-        $this->repository ??= new AuthRepository();
-        $this->authContext ??= new AuthContext($this->repository);
-    }
+        private AuthRepository $repository,
+        private AuthContext $authContext,
+        private TenantContext $tenantContext
+    ) {}
 
     public function login(Request $request): array
     {
@@ -34,7 +33,7 @@ final class AuthService
         }
 
         $passwordSha1 = sha1($password);
-        $llave = sha1($usuario . date('Ymdhms'));
+        $llave = bin2hex(random_bytes(20));
 
         $result = $this->repository->login($usuario, $passwordSha1, $llave);
 
@@ -198,7 +197,7 @@ final class AuthService
     public function setPassword(Request $request): array
     {
         $password = trim((string) $request->input('password', $request->input('pass', $request->input('_pass', ''))));
-        $userId = (int) $request->input('id_usuario', $request->input('_id_usuario', 0));
+        $requestedUserId = (int) $request->input('id_usuario', $request->input('_id_usuario', 0));
 
         if ($password === '') {
             return [
@@ -209,17 +208,13 @@ final class AuthService
             ];
         }
 
-        if ($userId <= 0) {
-            $context = $this->authContext->resolve($request);
-
-            if (($context['success'] ?? false) === false) {
-                return $context;
-            }
-
-            $userId = (int) ($context['full_user']['ID'] ?? 0);
+        $context = $this->authContext->resolve($request, false);
+        if (($context['success'] ?? false) === false) {
+            return $context;
         }
 
-        if ($userId <= 0) {
+        $authenticatedUserId = (int) ($context['full_user']['ID'] ?? 0);
+        if ($authenticatedUserId <= 0) {
             return [
                 'success' => false,
                 'code' => 'USER_NOT_FOUND',
@@ -228,6 +223,16 @@ final class AuthService
             ];
         }
 
+        if ($requestedUserId > 0 && $requestedUserId !== $authenticatedUserId) {
+            return [
+                'success' => false,
+                'code' => 'USER_PASSWORD_CHANGE_FORBIDDEN',
+                'message' => 'Solo puede cambiar su propia contraseña',
+                'status' => 403,
+            ];
+        }
+
+        $userId = $authenticatedUserId;
         $updated = $this->repository->updatePassword($userId, sha1($password), true);
 
         if ($updated === false) {
@@ -252,24 +257,22 @@ final class AuthService
 
     public function logout(Request $request): array
     {
-        $token = trim((string) $request->input('llaveSession', $request->input('_llaveSession', $request->input('key_registro', ''))));
-
-        if ($token === '') {
-            return [
-                'success' => false,
-                'code' => 'VALIDATION_ERROR',
-                'message' => 'Debe enviar una llave de session',
-                'status' => 422,
-            ];
+        $context = $this->authContext->authenticateSession($request);
+        if (($context['success'] ?? false) === false) {
+            return $context;
         }
 
-        $session = $this->repository->findSessionByToken($token);
-        if ($session === null) {
+        $token = $context['token'];
+        $requestedToken = trim((string) $request->input(
+            'llaveSession',
+            $request->input('_llaveSession', $request->input('key_registro', ''))
+        ));
+        if ($requestedToken !== '' && !hash_equals($token, $requestedToken)) {
             return [
                 'success' => false,
-                'code' => 'TOKEN_NOT_FOUND',
-                'message' => 'La llave de session no es valida',
-                'status' => 404,
+                'code' => 'AUTHENTICATION_CONTEXT_MISMATCH',
+                'message' => 'La llave de cierre no coincide con la sesión autenticada',
+                'status' => 401,
             ];
         }
 

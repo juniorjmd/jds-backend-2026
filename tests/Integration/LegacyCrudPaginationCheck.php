@@ -1,45 +1,43 @@
 <?php
 declare(strict_types=1);
 
-use App\Core\Database\Connection;
+use App\Core\Database\ConnectionFactory;
+use App\Core\Http\Request;
 use App\Modules\LegacyCrud\LegacyCrudRepository;
+use App\Core\Tenancy\TenantRegistry;
+use App\Core\Tenancy\TenantResolver;
 
 require_once __DIR__ . '/../../vendor/autoload.php';
 
-$envMap = [
-    'PHASE32_TEST_DB_HOST' => 'DB_HOST',
-    'PHASE32_TEST_DB_PORT' => 'DB_PORT',
-    'PHASE32_TEST_DB_NAME' => 'DB_DATABASE',
-    'PHASE32_TEST_DB_USER' => 'DB_USERNAME',
-    'PHASE32_TEST_DB_PASSWORD' => 'DB_PASSWORD',
-];
-
-foreach ($envMap as $source => $target) {
-    $value = getenv($source);
-    if ($value === false || $value === '') {
-        fwrite(STDERR, "Missing required environment variable: {$source}\n");
-        exit(1);
-    }
-
-    $_ENV[$target] = $value;
-}
-
-if (getenv('PHASE32_TEST_DB_HOST') !== '127.0.0.1'
-    || getenv('PHASE32_TEST_DB_PORT') !== '3307'
-    || getenv('PHASE32_TEST_DB_NAME') !== 'jds_carwash_test'
-    || getenv('PHASE32_TEST_DB_USER') !== 'jds_phase3_test') {
-    fwrite(STDERR, "Refusing to run outside the isolated jds_carwash_test database.\n");
+$dotenv = Dotenv\Dotenv::createImmutable(dirname(__DIR__, 2));
+$dotenv->safeLoad();
+$registry = TenantRegistry::fromEnvironment();
+$tenant = $registry->find('empresa-funcional');
+if ($tenant === null
+    || $tenant->databaseHost() !== '127.0.0.1'
+    || $tenant->databasePort() !== 3307
+    || $tenant->databaseName() !== 'jds_carwash_test') {
+    fwrite(STDERR, "Refusing to run outside the isolated functional QA tenant.\n");
     exit(1);
 }
 
-$connection = Connection::get();
+$request = new Request(
+    'GET',
+    ['host' => 'jds-carwash.test'],
+    [],
+    [],
+    ['SOFDLA_TENANT_ID' => 'empresa-funcional']
+);
+$tenant = (new TenantResolver($registry))->resolve($request);
+$context = (new ConnectionFactory())->connect($tenant);
+$connection = $context->connection();
 $identity = $connection->query(
     'SELECT DATABASE() AS db_name, @@port AS port, CURRENT_USER() AS current_user_name'
 )->fetch(PDO::FETCH_ASSOC);
 
 if (($identity['db_name'] ?? null) !== 'jds_carwash_test'
     || (int) ($identity['port'] ?? 0) !== 3307
-    || !str_starts_with((string) ($identity['current_user_name'] ?? ''), 'jds_phase3_test@')) {
+    || !str_starts_with((string) ($identity['current_user_name'] ?? ''), $tenant->databaseUsername() . '@')) {
     fwrite(STDERR, "Connected database identity does not match the isolated test target.\n");
     exit(1);
 }
@@ -60,7 +58,7 @@ try {
         $insert->execute([$id, "row-{$id}"]);
     }
 
-    $repository = new LegacyCrudRepository();
+    $repository = new LegacyCrudRepository($context);
     $firstPage = $repository->select($table, ['id', 'label'], [], [['id', 'ASC']], 2);
     $secondPage = $repository->select($table, ['id', 'label'], [], [['id', 'ASC']], 2, 2);
     $allRows = $repository->select($table, ['id', 'label'], [], [['id', 'ASC']]);

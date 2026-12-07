@@ -8,15 +8,15 @@ use App\Modules\DatosIniciales\Repositories\DatosInicialesRepository;
 class DatosInicialesService
 {
     public function __construct(
-        private ?DatosInicialesRepository $repository = null
-    ) {
-        $this->repository ??= new DatosInicialesRepository();
-    }
+        private DatosInicialesRepository $repository
+    ) {}
 
-    public function getPrincipalBranchData(): array
+    public function getPrincipalBranchData(bool $authenticated): array
     {
         $description = sha1('JDS_SUCURSAL_PRINCIPAL');
-        $branches = $this->repository->findPrincipalBranchByDescription($description);
+        $branches = $authenticated
+            ? $this->repository->findPrincipalBranchByDescription($description)
+            : $this->repository->findPrincipalBranchBrandingByDescription($description);
 
         if ($branches === []) {
             throw new \Exception('Error de datos, No existen valores iniciales para consultar');

@@ -11,7 +11,7 @@ class PersonasService
     public function __construct(
         private Request $request,
         private $authContext,
-        private ?PersonasRepository $repository = null
+        private PersonasRepository $repository
     ) {
     }
 
@@ -165,7 +165,6 @@ class PersonasService
 
     private function repository(): PersonasRepository
     {
-        $this->repository ??= new PersonasRepository();
         return $this->repository;
     }
 

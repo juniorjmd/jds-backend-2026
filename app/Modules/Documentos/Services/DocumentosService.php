@@ -12,7 +12,7 @@ class DocumentosService
     public function __construct(
         private Request $request,
         private $authContext,
-        private ?DocumentosRepository $repository = null
+        private DocumentosRepository $repository
     ) {
     }
 
@@ -1056,7 +1056,6 @@ class DocumentosService
 
     private function repository(): DocumentosRepository
     {
-        $this->repository ??= new DocumentosRepository();
         return $this->repository;
     }
 

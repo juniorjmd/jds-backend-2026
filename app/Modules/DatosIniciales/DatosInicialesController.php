@@ -5,21 +5,33 @@ namespace App\Modules\DatosIniciales;
 
 use App\Core\Http\Request;
 use App\Core\Http\Response;
+use App\Modules\Auth\AuthContext;
 use App\Modules\DatosIniciales\Services\DatosInicialesService;
 
 class DatosInicialesController
 {
     public function __construct(
         private Request $request,
-        private ?DatosInicialesService $service = null
-    ) {
-        $this->service ??= new DatosInicialesService();
-    }
+        private DatosInicialesService $service,
+        private AuthContext $authContext
+    ) {}
 
     public function getPrincipalBranchData(): void
     {
         try {
-            Response::ok($this->service->getPrincipalBranchData());
+            $authenticated = $this->authContext->isAuthenticated();
+            if ($authenticated) {
+                $context = $this->authContext->resolve($this->request, false);
+                if (($context['success'] ?? false) === false) {
+                    Response::fail(
+                        $context['code'] ?? 'AUTHORIZATION_REQUIRED',
+                        $context['message'] ?? 'El usuario no tiene permisos asignados',
+                        $context['status'] ?? 403
+                    );
+                }
+            }
+
+            Response::ok($this->service->getPrincipalBranchData($authenticated));
         } catch (\Throwable $e) {
             Response::fail('GET_SUCURSAL_PRINCIPAL_DATA_ERROR', $e->getMessage(), 500);
         }

@@ -11,10 +11,8 @@ class VehiculosService
     public function __construct(
         private Request $request,
         private $authContext,
-        private ?VehiculosRepository $repository = null
-    ) {
-        $this->repository ??= new VehiculosRepository();
-    }
+        private VehiculosRepository $repository
+    ) {}
 
     public function createDocumentForVehicleService(array $payload): array
     {

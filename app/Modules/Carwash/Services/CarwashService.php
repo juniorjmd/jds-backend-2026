@@ -10,9 +10,9 @@ class CarwashService
 {
     private Request $request;
     private object $authContext;
-    private ?CarwashRepository $repository;
+    private CarwashRepository $repository;
 
-    public function __construct(Request $request, object $authContext, ?CarwashRepository $repository = null)
+    public function __construct(Request $request, object $authContext, CarwashRepository $repository)
     {
         $this->request = $request;
         $this->authContext = $authContext;
@@ -234,7 +234,6 @@ class CarwashService
 
     private function repository(): CarwashRepository
     {
-        $this->repository ??= new CarwashRepository();
         return $this->repository;
     }
 }

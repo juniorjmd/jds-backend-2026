@@ -12,7 +12,7 @@ class VentasService
     public function __construct(
         private Request $request,
         private $authContext,
-        private ?VentasRepository $repository = null
+        private VentasRepository $repository
     ) {
     }
 
@@ -551,7 +551,6 @@ class VentasService
 
     private function repository(): VentasRepository
     {
-        $this->repository ??= new VentasRepository();
         return $this->repository;
     }
 }

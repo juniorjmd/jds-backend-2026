@@ -10,10 +10,8 @@ use App\Modules\Auth\Services\AuthService;
 final class AuthController
 {
     public function __construct(
-        private ?AuthService $service = null
-    ) {
-        $this->service ??= new AuthService();
-    }
+        private AuthService $service
+    ) {}
 
     public function index(Request $request): array
     {
