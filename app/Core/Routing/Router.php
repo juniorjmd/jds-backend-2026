@@ -144,7 +144,7 @@ final class Router
             && $path === '/api/login'
             && $action === 'ef2e1d89937fba9f888516293ab1e19e7ed789a5';
 
-        if ($isLogin) {
+        if ($isLogin && !$this->authContext->hasCredential($request)) {
             return;
         }
 
@@ -152,7 +152,7 @@ final class Router
             && $path === '/api/datosiniciales'
             && $action === 'GET_SUCURSAL_PRINCIPAL_DATA';
 
-        if ($isPrincipalBranchBranding && !$this->authContext->hasToken($request)) {
+        if ($isPrincipalBranchBranding && !$this->authContext->hasCredential($request)) {
             return;
         }
 

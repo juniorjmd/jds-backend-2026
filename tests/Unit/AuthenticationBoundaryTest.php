@@ -49,7 +49,16 @@ function runAuthenticationBoundaryProbe(string $probe): never
     $connection = new PDO('sqlite::memory:');
     if (in_array(
         $probe,
-        ['invalid-branding-token', 'password-recovery', 'password-recovery-path', 'password-recovery-path-get'],
+        [
+            'invalid-branding-token',
+            'invalid-branding-bearer',
+            'malformed-branding-bearer',
+            'conflicting-branding-credentials',
+            'login-invalid-credential',
+            'password-recovery',
+            'password-recovery-path',
+            'password-recovery-path-get',
+        ],
         true
     )) {
         $connection->exec('CREATE TABLE vw_session (`key` TEXT, estado TEXT, usuario INTEGER)');
@@ -85,6 +94,47 @@ function runAuthenticationBoundaryProbe(string $probe): never
             [
                 'action' => 'GET_SUCURSAL_PRINCIPAL_DATA',
                 '_llaveSession' => 'invalid-token',
+            ],
+            [],
+            ['REQUEST_URI' => '/api/datosiniciales/']
+        ),
+        'invalid-branding-bearer' => new Request(
+            'POST',
+            ['authorization' => 'Bearer invalid-token'],
+            ['action' => 'GET_SUCURSAL_PRINCIPAL_DATA'],
+            [],
+            ['REQUEST_URI' => '/api/datosiniciales/']
+        ),
+        'malformed-branding-bearer' => new Request(
+            'POST',
+            ['authorization' => 'Basic invalid-token'],
+            ['action' => 'GET_SUCURSAL_PRINCIPAL_DATA'],
+            [],
+            ['REQUEST_URI' => '/api/datosiniciales/']
+        ),
+        'conflicting-branding-credentials' => new Request(
+            'POST',
+            [
+                'authorization' => 'Bearer bearer-token',
+                'x-session-token' => 'legacy-token',
+            ],
+            ['action' => 'GET_SUCURSAL_PRINCIPAL_DATA'],
+            [],
+            ['REQUEST_URI' => '/api/datosiniciales/']
+        ),
+        'login-invalid-credential' => new Request(
+            'POST',
+            ['authorization' => 'Bearer invalid-token'],
+            ['action' => 'ef2e1d89937fba9f888516293ab1e19e7ed789a5'],
+            [],
+            ['REQUEST_URI' => '/api/login/']
+        ),
+        'empty-credential-with-bearer' => new Request(
+            'POST',
+            ['authorization' => 'Bearer valid-session'],
+            [
+                'action' => 'GET_SUCURSAL_PRINCIPAL_DATA',
+                '_llaveSession' => '',
             ],
             [],
             ['REQUEST_URI' => '/api/datosiniciales/']
@@ -224,6 +274,59 @@ authenticationBoundaryCheck(
     ($tokenMismatch['code'] ?? null) === 'AUTHENTICATION_CONTEXT_MISMATCH',
     'A request must not switch its authenticated token'
 );
+$duplicateCredentials = $authContext->authenticateSession(new Request(
+    'POST',
+    [
+        'authorization' => 'Bearer functional-session, Bearer functional-session',
+        'x-session-token' => 'functional-session, functional-session',
+    ],
+    [],
+    [],
+    []
+));
+authenticationBoundaryCheck(
+    ($duplicateCredentials['success'] ?? false) === true,
+    'Identical Authorization and legacy session credentials must remain compatible'
+);
+$conflictingCredentials = $authContext->authenticateSession(new Request(
+    'POST',
+    [
+        'authorization' => 'Bearer functional-session',
+        'x-session-token' => 'different-session',
+    ],
+    [],
+    [],
+    []
+));
+authenticationBoundaryCheck(
+    ($conflictingCredentials['code'] ?? null) === 'INVALID_SESSION_CREDENTIAL',
+    'Conflicting session credentials must be rejected before session lookup'
+);
+$emptyCredentialWithValidBearer = $authContext->authenticateSession(new Request(
+    'POST',
+    ['authorization' => 'Bearer functional-session'],
+    ['_llaveSession' => ''],
+    [],
+    []
+));
+authenticationBoundaryCheck(
+    ($emptyCredentialWithValidBearer['code'] ?? null) === 'INVALID_SESSION_CREDENTIAL',
+    'An empty recognized credential must not fall through to a valid Bearer credential'
+);
+$redirectAuthorization = new AuthContext(new AuthRepository(
+    authenticationBoundaryContext($functionalDatabase)
+));
+$redirectSession = $redirectAuthorization->authenticateSession(new Request(
+    'POST',
+    [],
+    [],
+    [],
+    ['REDIRECT_HTTP_AUTHORIZATION' => 'Bearer functional-session']
+));
+authenticationBoundaryCheck(
+    ($redirectSession['success'] ?? false) === true,
+    'Authorization forwarded through REDIRECT_HTTP_AUTHORIZATION must be recognized'
+);
 
 $uxDatabase = new PDO('sqlite::memory:');
 $uxDatabase->exec('CREATE TABLE vw_session (`key` TEXT, estado TEXT, usuario INTEGER)');
@@ -246,6 +349,11 @@ authenticationBoundaryCheck(
 foreach ([
     'protected-route' => 'AUTHENTICATION_REQUIRED',
     'invalid-branding-token' => 'TOKEN_NOT_FOUND',
+    'invalid-branding-bearer' => 'TOKEN_NOT_FOUND',
+    'malformed-branding-bearer' => 'INVALID_SESSION_CREDENTIAL',
+    'conflicting-branding-credentials' => 'INVALID_SESSION_CREDENTIAL',
+    'login-invalid-credential' => 'TOKEN_NOT_FOUND',
+    'empty-credential-with-bearer' => 'INVALID_SESSION_CREDENTIAL',
     'password-recovery' => 'PASSWORD_RECOVERY_UNAVAILABLE',
     'password-recovery-anonymous' => 'AUTHENTICATION_REQUIRED',
     'password-recovery-path' => 'PASSWORD_RECOVERY_UNAVAILABLE',

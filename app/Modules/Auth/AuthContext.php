@@ -14,16 +14,25 @@ final class AuthContext
         private AuthRepository $repository
     ) {}
 
-    public function hasToken(Request $request): bool
+    public function hasCredential(Request $request): bool
     {
-        return $this->resolveToken($request) !== null;
+        return $this->resolveToken($request)['present'];
     }
 
     public function authenticateSession(Request $request): array
     {
-        $token = $this->resolveToken($request);
+        $credential = $this->resolveToken($request);
+        $token = $credential['token'];
 
         if ($token === null) {
+            if ($credential['present']) {
+                return $this->fail(
+                    'INVALID_SESSION_CREDENTIAL',
+                    'La credencial de sesión está vacía, malformada o es contradictoria',
+                    401
+                );
+            }
+
             return $this->fail(
                 'AUTHENTICATION_REQUIRED',
                 'Debe enviar una credencial de sesión válida',
@@ -193,24 +202,67 @@ final class AuthContext
         return false;
     }
 
-    private function resolveToken(Request $request): ?string
+    private function resolveToken(Request $request): array
     {
-        $candidates = [
-            $request->input('key_registro'),
-            $request->input('_llaveSession'),
-            $request->header('x-session-token'),
-            $request->bearerToken(),
-        ];
+        $candidates = [];
+        $present = false;
 
-        foreach ($candidates as $candidate) {
-            $value = trim((string) $candidate);
+        foreach (['key_registro', '_key_registro', '_llaveSession', '__llaveSession'] as $key) {
+            foreach ([$request->body(), $request->query()] as $source) {
+                if (!array_key_exists($key, $source)) {
+                    continue;
+                }
 
-            if ($value !== '') {
-                return $value;
+                $present = true;
+                $candidate = $source[$key];
+                if (!is_string($candidate) && !is_int($candidate)) {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $value = trim((string) $candidate);
+                if ($value === '') {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $candidates[] = $value;
             }
         }
 
-        return null;
+        foreach ($request->headerValues('x-session-token') as $headerValue) {
+            $present = true;
+            foreach (explode(',', $headerValue) as $candidate) {
+                $value = trim($candidate);
+                if ($value === '') {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $candidates[] = $value;
+            }
+        }
+
+        foreach ($request->headerValues('authorization') as $headerValue) {
+            $present = true;
+            foreach (explode(',', $headerValue) as $authorization) {
+                if (preg_match('/^Bearer\s+(\S+)$/i', trim($authorization), $matches) !== 1) {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $candidates[] = $matches[1];
+            }
+        }
+
+        if (!$present || $candidates === []) {
+            return ['present' => $present, 'token' => null];
+        }
+
+        $token = $candidates[0];
+        foreach (array_slice($candidates, 1) as $candidate) {
+            if (!hash_equals($token, $candidate)) {
+                return ['present' => true, 'token' => null];
+            }
+        }
+
+        return ['present' => true, 'token' => $token];
     }
 
     private function buildPermissionTree(array $permissionRows, int $parentId): array
