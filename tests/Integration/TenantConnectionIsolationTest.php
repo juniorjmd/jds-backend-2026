@@ -12,8 +12,16 @@ $dotenv = Dotenv\Dotenv::createImmutable(dirname(__DIR__, 2));
 $dotenv->safeLoad();
 
 $expectedTenants = [
-    'empresa-ux' => ['database' => 'jds_carwash_ux', 'host' => 'jds-carwash-ux.test'],
-    'empresa-funcional' => ['database' => 'jds_carwash_test', 'host' => 'jds-carwash.test'],
+    'empresa-ux' => [
+        'database' => 'jds_carwash_ux',
+        'host' => 'localhost',
+        'origin' => 'http://localhost:8081',
+    ],
+    'empresa-funcional' => [
+        'database' => 'jds_carwash_test',
+        'host' => 'jds-carwash.test',
+        'origin' => 'http://jds-carwash.test:8081',
+    ],
 ];
 $registry = TenantRegistry::fromEnvironment();
 $resolver = new TenantResolver($registry);
@@ -35,7 +43,10 @@ foreach ($expectedTenants as $tenantId => $target) {
 
     $request = new Request(
         'GET',
-        ['host' => $target['host']],
+        [
+            'host' => $target['host'],
+            'origin' => $target['origin'],
+        ],
         [],
         [],
         ['SOFDLA_TENANT_ID' => $tenantId]
