@@ -2,7 +2,7 @@
 declare(strict_types=1);
 // BD-03 offline compiler. Never connects to MariaDB or executes SQL.
 // Usage: php compile.php reference.json prior-reference.json inventory.json output-directory
-if (PHP_SAPI !== 'cli' || !in_array($argc, [5,7], true)) { exit(2); }
+if (PHP_SAPI !== 'cli' || !in_array($argc, [5,7,9], true)) { exit(2); }
 function requireCondition(bool $ok, string $message): void {
     if (!$ok) { throw new RuntimeException($message); }
 }
@@ -63,13 +63,13 @@ try {
             }
         }
     }
-    if ($argc === 7) {
-        $raw = file_get_contents($argv[5]);
-        requireCondition($raw !== false && preg_match('/^[a-f0-9]{64}$/D', $argv[6]) && hash('sha256',$raw) === $argv[6], 'Supplement hash mismatch');
+    $supplementSeen = [];
+    for ($arg=5; $arg<$argc; $arg+=2) {
+        $raw = file_get_contents($argv[$arg]);
+        requireCondition($raw !== false && preg_match('/^[a-f0-9]{64}$/D', $argv[$arg+1]) && hash('sha256',$raw) === $argv[$arg+1], 'Supplement hash mismatch');
         $supplement = json_decode($raw,true,512,JSON_THROW_ON_ERROR);
-        $qaPackage = ($supplement['contract_version'] ?? null) === 2 && $argv[6] === '9505404b576726bc8432214bedf79372733943f29854f6f567f071af15c898dc';
+        $qaPackage = ($supplement['contract_version'] ?? null) === 2 && $argv[$arg+1] === '9505404b576726bc8432214bedf79372733943f29854f6f567f071af15c898dc';
         requireCondition($qaPackage || ($supplement['version'] === 2 && $supplement['base_reference_sha256'] === '0d00b4475ea7300e800d08a87e2c413acc6d1964cdc5e14e30fdbb0427c6dd3c'), 'Supplement version mismatch');
-        $supplementSeen = [];
         foreach ($supplement['objects'] as $o) {
             $key = $o['type'].':'.$o['name'];
             requireCondition(isset($expectedObjects[$key]) && !isset($supplementSeen[$key]), 'Unknown or duplicate object');
@@ -115,6 +115,14 @@ try {
             }
             $objects[$key] = ['template'=>$body,'source'=>$o['source_blob'],'review_reference'=>$o['review_reference'],'object_dependencies'=>$o['object_dependencies'],'table_dependencies'=>$o['table_dependencies'],'security_mode'=>$effective,'creation_sql_mode'=>$o['creation_sql_mode'],'creation_context'=>$o['creation_context'],'provenance_kind'=>$o['provenance_kind'],'security_review'=>$o['security_review'],'state'=>'compiled','context_complete'=>$o['creation_sql_mode']!==null && !in_array(null,$o['creation_context'],true),'creation_context_status'=>$o['creation_context_status']??null,'approved_installation_context'=>null,'source_locator'=>$o['source_locator']??null,'dependency_analysis'=>$o['dependency_analysis']??null,'security_mismatch'=>$securityMismatch];
         }
+    }
+    if ($argc === 9) {
+        requireCondition($argv[6]==='9505404b576726bc8432214bedf79372733943f29854f6f567f071af15c898dc' && $argv[8]==='8eed86f92048e1aa8d3f36bd357a11977470e514b0312c399f4b9260a5d4ba0b' && count($objects)===327,'Unexpected consolidated package');
+    }
+    $unresolvedMarkers=[];
+    foreach ($objects as $key=>$object) {
+        preg_match_all('/\{\{([A-Z_][A-Z0-9_]*)\}\}/',$object['template'],$markers);
+        $unresolvedMarkers[$key]=array_values(array_unique($markers[1]));
     }
     // Confirmed corrections from COP-ORQ-ME-009-005; preserve source bodies.
     foreach (['PROCEDURE:sp_crear_editar_perfil'=>'perfiles','PROCEDURE:sp_generar_movimientos_cuenta_inventario_compra'=>'documento_iva_retenciones'] as $key=>$table) {
@@ -165,6 +173,8 @@ try {
         'table_sha256' => array_map(fn($s)=>hash('sha256',$s), $ordered),
         'routine_sha256' => array_map(fn($s)=>hash('sha256',$s), $routines),
         'pending_objects' => $ref['object_review'],
+        'unresolved_markers' => $unresolvedMarkers,
+        'package_sha256' => $argc===9?[$argv[6],$argv[8]]:($argc===7?[$argv[6]]:[]),
         'missing_templates' => array_values(array_filter($ref['object_review'], fn($o)=>!isset($objects[$o['type'].':'.$o['name']]))),
         'declared_dependency_closure' => $closure,
         'candidate_creation_order' => $order,
