@@ -2,7 +2,7 @@
 declare(strict_types=1);
 // BD-03 offline compiler. Never connects to MariaDB or executes SQL.
 // Usage: php compile.php reference.json prior-reference.json inventory.json output-directory
-if (PHP_SAPI !== 'cli' || $argc !== 5) { exit(2); }
+if (PHP_SAPI !== 'cli' || !in_array($argc, [5,7], true)) { exit(2); }
 function requireCondition(bool $ok, string $message): void {
     if (!$ok) { throw new RuntimeException($message); }
 }
@@ -50,6 +50,37 @@ try {
         $routines[$r['name']] = $body;
     }
     requireCondition(count($routines) === 3, 'Critical routine count mismatch');
+    // Optional reviewed supplement, pinned by an independently supplied SHA256.
+    $objects = [];
+    $expectedObjects = [];
+    foreach ($ref['object_review'] as $o) {
+        $expectedObjects[$o['type'].':'.$o['name']] = $o;
+    }
+    foreach ($routines as $name => $body) {
+        foreach (['FUNCTION','PROCEDURE'] as $type) {
+            if (isset($expectedObjects[$type.':'.$name])) {
+                $objects[$type.':'.$name] = ['template'=>$body,'source'=>'pinned-critical-reference'];
+            }
+        }
+    }
+    if ($argc === 7) {
+        $raw = file_get_contents($argv[5]);
+        requireCondition($raw !== false && preg_match('/^[a-f0-9]{64}$/D', $argv[6]) && hash('sha256',$raw) === $argv[6], 'Supplement hash mismatch');
+        $supplement = json_decode($raw,true,512,JSON_THROW_ON_ERROR);
+        requireCondition($supplement['version'] === 1 && $supplement['base_reference_sha256'] === '0d00b4475ea7300e800d08a87e2c413acc6d1964cdc5e14e30fdbb0427c6dd3c', 'Supplement version mismatch');
+        foreach ($supplement['objects'] as $o) {
+            $key = $o['type'].':'.$o['name'];
+            requireCondition(isset($expectedObjects[$key]) && !isset($objects[$key]), 'Unknown or duplicate object');
+            $body = $o['definition_template'];
+            requireCondition(hash('sha256',$body) === $o['sha256'], 'Object hash mismatch');
+            requireCondition(preg_match('/^[a-f0-9]{40}$/D',$o['source_blob']) === 1 && is_string($o['review_reference']) && trim($o['review_reference']) !== '', 'Missing provenance');
+            requireCondition(substr_count($body,'{{TENANT_DEFINER}}') === 1 && preg_match('/^CREATE\s+DEFINER\s*=\s*\{\{TENANT_DEFINER\}\}\s+'.preg_quote($o['type'],'/').'\s+`?'.preg_quote($o['name'],'/').'`?(?=\s|\()/i',$body) === 1, 'Unexpected object header');
+            requireCondition($o['security_mode'] === $expectedObjects[$key]['security_mode'], 'Security mode mismatch');
+            requireCondition(!array_diff($o['table_dependencies'],array_keys($ordered)), 'Unknown table dependency');
+            requireCondition(!array_diff($o['object_dependencies'],array_keys($expectedObjects)), 'Unknown object dependency');
+            $objects[$key] = ['template'=>$body,'source'=>$o['source_blob'],'review_reference'=>$o['review_reference'],'object_dependencies'=>$o['object_dependencies'],'security_mode'=>$o['security_mode']];
+        }
+    }
     $manifest = [
         'status' => 'BLOCKED_NOT_INSTALLABLE',
         'base' => 'ca6d622b1a7363e5497810ccbda120b099e13307',
@@ -57,13 +88,15 @@ try {
         'table_order' => array_keys($ordered),
         'table_sha256' => array_map(fn($s)=>hash('sha256',$s), $ordered),
         'routine_sha256' => array_map(fn($s)=>hash('sha256',$s), $routines),
-        'pending_objects' => array_values(array_filter($ref['object_review'], fn($o)=>!isset($routines[$o['name']]) || !in_array($o['type'], ['FUNCTION','PROCEDURE'], true))),
+        'pending_objects' => array_values(array_filter($ref['object_review'], fn($o)=>!isset($objects[$o['type'].':'.$o['name']]))),
+        'object_sha256' => array_map(fn($o)=>hash('sha256',$o['template']),$objects),
         'blockers' => ['remaining_object_bodies_and_equivalence','definer_effective_privileges','identification_catalog_and_parameters','approved_admin_profile_and_seed','installation_approval'],
     ];
     requireCondition(!file_exists($argv[4]), 'Output must be a new directory');
     requireCondition(mkdir($argv[4], 0700), 'Cannot create output directory');
     $files = [
         'tables.json' => $ordered,
+        'object-templates.json' => $objects,
         'routine-templates.json' => $routines,
         'catalog-reference.json' => ['technical'=>$ref['catalogs'],'resources'=>$inventory['permission_catalog']],
         'manifest.json' => $manifest,
@@ -72,7 +105,7 @@ try {
         $json = json_encode($data, JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)."\n";
         requireCondition(file_put_contents($argv[4].DIRECTORY_SEPARATOR.$name, $json, LOCK_EX) === strlen($json), 'Output write failed');
     }
-    fwrite(STDOUT, "123 tables and 3 routine templates compiled; installation BLOCKED.\n");
+    fwrite(STDOUT, "123 tables and reviewed object templates compiled; installation BLOCKED.\n");
 } catch (Throwable $e) {
     fwrite(STDERR, "BD-03: ".$e->getMessage()."\n");
     exit(1);
