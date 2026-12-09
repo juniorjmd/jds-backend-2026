@@ -116,6 +116,20 @@ try {
             $objects[$key] = ['template'=>$body,'source'=>$o['source_blob'],'review_reference'=>$o['review_reference'],'object_dependencies'=>$o['object_dependencies'],'table_dependencies'=>$o['table_dependencies'],'security_mode'=>$effective,'creation_sql_mode'=>$o['creation_sql_mode'],'creation_context'=>$o['creation_context'],'provenance_kind'=>$o['provenance_kind'],'security_review'=>$o['security_review'],'state'=>'compiled','context_complete'=>$o['creation_sql_mode']!==null && !in_array(null,$o['creation_context'],true),'creation_context_status'=>$o['creation_context_status']??null,'approved_installation_context'=>null,'source_locator'=>$o['source_locator']??null,'dependency_analysis'=>$o['dependency_analysis']??null,'security_mismatch'=>$securityMismatch];
         }
     }
+    // Confirmed corrections from COP-ORQ-ME-009-005; preserve source bodies.
+    foreach (['PROCEDURE:sp_crear_editar_perfil'=>'perfiles','PROCEDURE:sp_generar_movimientos_cuenta_inventario_compra'=>'documento_iva_retenciones'] as $key=>$table) {
+        if (isset($objects[$key])) {
+            requireCondition(isset($ordered[$table]),'Confirmed dependency absent');
+            $objects[$key]['table_dependencies']=array_values(array_unique(array_merge($objects[$key]['table_dependencies'],[$table])));
+            $objects[$key]['dependency_correction_reference']='COP-ORQ-ME-009-005';
+        }
+    }
+    foreach (['FUNCTION:GetChildren','FUNCTION:get_recurso_hijos'] as $key) {
+        if (isset($objects[$key])) {
+            $objects[$key]['object_dependencies']=array_values(array_unique(array_merge($objects[$key]['object_dependencies'],[$key])));
+            $objects[$key]['recursive_function_blocked']=true;
+        }
+    }
     // Closure over declared dependencies, including the known trigger edges.
     $required = ['FUNCTION:getIdContadorByName','PROCEDURE:sp_aplicar_compra_idempotente','PROCEDURE:sp_generar_abonos_cartera','PROCEDURE:sp_generar_abonos_credito','PROCEDURE:sp_generar_movimientos_cuenta_inventario','PROCEDURE:sp_generar_movimientos_cuenta_pagos','PROCEDURE:sp_generar_movimientos_devolucion','PROCEDURE:sp_generar_movimientos_nota_debito'];
     if (isset($objects['TRIGGER:documentos_AFTER_UPDATE'])) {
