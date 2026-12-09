@@ -1,0 +1,1038 @@
+{
+  "source_blob": "e9748b5878b3d7c59956a2876608e2466c072697",
+  "source_sha256": "9505404b576726bc8432214bedf79372733943f29854f6f567f071af15c898dc",
+  "status": "static_candidates_not_approved",
+  "method": "DECLARE match and no direct relation-position match; not SQL parser",
+  "objects": [
+    {
+      "object": "FUNCTION:GetChildren",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "MenuHierarchy"
+      ]
+    },
+    {
+      "object": "FUNCTION:ID_TIPO_RELACION",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "tipo_relacion_mail_cliente"
+      ]
+    },
+    {
+      "object": "FUNCTION:getEstablecimientoActivo",
+      "declared_local_candidates": [
+        "_esta",
+        "_flag"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "FUNCTION:getIdExistenciaActiva",
+      "declared_local_candidates": [
+        "_esta",
+        "_flag"
+      ],
+      "remaining_tokens": [
+        "prd_actualizacion_existencias"
+      ]
+    },
+    {
+      "object": "PROCEDURE:GetMenus",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "TempMenuHierarchy"
+      ]
+    },
+    {
+      "object": "PROCEDURE:SP_CREAR_DOCUMENTO_COTIZACION",
+      "declared_local_candidates": [
+        "contador"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:abrir_caja",
+      "declared_local_candidates": [
+        "_estado_caja",
+        "_id_cierre",
+        "count"
+      ],
+      "remaining_tokens": [
+        "_valorInicial"
+      ]
+    },
+    {
+      "object": "PROCEDURE:actualizaCierresPagos",
+      "declared_local_candidates": [
+        "_idMedioDePago",
+        "_id_cierre_caja"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:cancelarDocumento",
+      "declared_local_candidates": [
+        "contador"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:cerrarCaja",
+      "declared_local_candidates": [
+        "_id",
+        "count"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumento",
+      "declared_local_candidates": [
+        "_esta"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumentoAbonoCxC",
+      "declared_local_candidates": [
+        "_clienteNombre",
+        "_esta"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumentoAbonoCxP",
+      "declared_local_candidates": [
+        "_clienteNombre"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumentoDevolucion",
+      "declared_local_candidates": [
+        "_caja"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumentoGasto",
+      "declared_local_candidates": [
+        "_esta"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumentoNotaDebito",
+      "declared_local_candidates": [
+        "_caja"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:crearNuevoDocumentoPorIngresoVehiculo",
+      "declared_local_candidates": [
+        "_esta"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:devolucionTotal",
+      "declared_local_candidates": [
+        "id_cuenta_cartera",
+        "vidProducto"
+      ],
+      "remaining_tokens": [
+        "abonoscartera",
+        "cartera",
+        "devoluciones",
+        "iva_devuelto",
+        "producto",
+        "ventas",
+        "ventastemp"
+      ]
+    },
+    {
+      "object": "PROCEDURE:distribuir_abono_en_cuotas",
+      "declared_local_candidates": [
+        "cuota_id"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:distribuir_abono_en_cuotas_credito",
+      "declared_local_candidates": [
+        "cuota_id"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:editarListaCompra",
+      "declared_local_candidates": [
+        "_idLinea"
+      ],
+      "remaining_tokens": [
+        "listacompra",
+        "listacompraedicion",
+        "producto"
+      ]
+    },
+    {
+      "object": "PROCEDURE:generarDomicilio",
+      "declared_local_candidates": [
+        "_id_cliente"
+      ],
+      "remaining_tokens": [
+        "_display_name"
+      ]
+    },
+    {
+      "object": "PROCEDURE:getAllProductosByCategoria",
+      "declared_local_candidates": [
+        "existencia_obj",
+        "img_obj",
+        "prd_obj",
+        "precio_obj"
+      ],
+      "remaining_tokens": [
+        "temp_productos_categoria"
+      ]
+    },
+    {
+      "object": "PROCEDURE:getAllProductosByMarca",
+      "declared_local_candidates": [
+        "existencia_obj",
+        "img_obj",
+        "prd_obj",
+        "precio_obj"
+      ],
+      "remaining_tokens": [
+        "temp_productos_marca"
+      ]
+    },
+    {
+      "object": "PROCEDURE:getAllProductosByName",
+      "declared_local_candidates": [
+        "existencia_obj",
+        "img_obj",
+        "prd_obj",
+        "precio_obj"
+      ],
+      "remaining_tokens": [
+        "temp_productos_nombre"
+      ]
+    },
+    {
+      "object": "PROCEDURE:getAllProductosCompletos",
+      "declared_local_candidates": [
+        "existencia_obj",
+        "img_obj",
+        "prd_obj",
+        "precio_obj"
+      ],
+      "remaining_tokens": [
+        "temp_productos_completos"
+      ]
+    },
+    {
+      "object": "PROCEDURE:getIdProductoCategoria",
+      "declared_local_candidates": [
+        "_contador"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:getProductoCompleto",
+      "declared_local_candidates": [
+        "existencia_obj",
+        "img_obj",
+        "prd_obj",
+        "precio_obj"
+      ],
+      "remaining_tokens": [
+        "IdProducto"
+      ]
+    },
+    {
+      "object": "PROCEDURE:ingresar_saldo_cuenta",
+      "declared_local_candidates": [
+        "_clase",
+        "_dia"
+      ],
+      "remaining_tokens": [
+        "_anio",
+        "_count",
+        "_mes"
+      ]
+    },
+    {
+      "object": "PROCEDURE:obtenerIdProductoCategoria",
+      "declared_local_candidates": [
+        "_contador"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:rectificaCantidades",
+      "declared_local_candidates": [
+        "vidProducto"
+      ],
+      "remaining_tokens": [
+        "listacompra"
+      ]
+    },
+    {
+      "object": "PROCEDURE:resumenCaja",
+      "declared_local_candidates": [
+        "idCajaResumen"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:resumenCajaParcial",
+      "declared_local_candidates": [
+        "idCajaResumen"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_Crear_editar_usuario",
+      "declared_local_candidates": [
+        "CLAVE_OK",
+        "LT1",
+        "LT2",
+        "LT3",
+        "_cod_1",
+        "_cod_2",
+        "_cod_3",
+        "_numusuario"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_SET_BANDERA",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "_id"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_actualizar_saldo_bonos",
+      "declared_local_candidates": [
+        "_documento_bono",
+        "v_idMedioDePago"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_aplicar_compra_idempotente",
+      "declared_local_candidates": [
+        "v_document_count",
+        "v_existing_document_id",
+        "v_request_count"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_asignar_consecutivo_factura",
+      "declared_local_candidates": [
+        "_cod_generado",
+        "_cont_codigo"
+      ],
+      "remaining_tokens": [
+        "_id_venta"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_cerrarCajaParcial",
+      "declared_local_candidates": [
+        "_id_corte_caja",
+        "count"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_cerrar_inventario",
+      "declared_local_candidates": [
+        "v_cantidad_anterior",
+        "v_count",
+        "v_existencia",
+        "v_fecha_creacion",
+        "v_id_producto"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_cerrar_inventario_candidate_20261203",
+      "declared_local_candidates": [
+        "v_existing_count",
+        "v_id_inventario",
+        "v_locked_bodega",
+        "v_mismatch_count",
+        "v_pending_count"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_cerrar_remision",
+      "declared_local_candidates": [
+        "_cantidadVendida",
+        "_total_valores"
+      ],
+      "remaining_tokens": [
+        "remision_cabeza",
+        "remision_detalle"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_crear_editar_perfil",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "Perfiles"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_crear_relacion_user_perfil",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "relacion_user_perfiles"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_devolver_producto",
+      "declared_local_candidates": [
+        "cntDevolucion"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_devolver_producto_cotizacion",
+      "declared_local_candidates": [
+        "cntDevolucion"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_devolver_producto_devolucion",
+      "declared_local_candidates": [
+        "cntDevolucion"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_devolver_producto_nota_debito",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "_movimiento",
+        "_total_S_iva",
+        "v_idCCntCxPagar"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_genera_fechas_pagos_compromisos",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "fecha_cuotas_creditos"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_abonos_cartera",
+      "declared_local_candidates": [
+        "v_nombreProducto"
+      ],
+      "remaining_tokens": [
+        "v_idCCntCCobrar"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_abonos_credito",
+      "declared_local_candidates": [
+        "_movimiento",
+        "v_idMedioDePago",
+        "v_nombreProducto"
+      ],
+      "remaining_tokens": [
+        "v_idCCntCCobrar",
+        "v_idCCntCxPagar"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_movimientos_cuenta_inventario",
+      "declared_local_candidates": [
+        "_movimiento",
+        "v_nombreProducto"
+      ],
+      "remaining_tokens": [
+        "id_resumen_iva",
+        "v_idCCntCCobrar"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_movimientos_cuenta_inventario_compra",
+      "declared_local_candidates": [
+        "_movimiento"
+      ],
+      "remaining_tokens": [
+        "_abono_inicial",
+        "_cant_actual",
+        "_id_existencia",
+        "_id_hst_iva_rete",
+        "_porc_retefuente",
+        "documento_IVA_retenciones",
+        "id_resumen_iva"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_movimientos_cuenta_pagos",
+      "declared_local_candidates": [
+        "_idCuentaContableGasto",
+        "_movimiento",
+        "v_idMedioDePago"
+      ],
+      "remaining_tokens": [
+        "_cantidadPagos",
+        "_cuentaBonos"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_movimientos_devolucion",
+      "declared_local_candidates": [
+        "_movimiento",
+        "v_nombreProducto"
+      ],
+      "remaining_tokens": [
+        "_cuentaBonos",
+        "v_idCCntCCobrar"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_generar_movimientos_nota_debito",
+      "declared_local_candidates": [
+        "_movimiento",
+        "v_nombreProducto"
+      ],
+      "remaining_tokens": [
+        "_cuentaBonos",
+        "v_idCCntCCobrar"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_inserta_nuevo_contador",
+      "declared_local_candidates": [
+        "_id"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_procesar_detalle_ordenes_carga",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "clientes_cabeza_remision",
+        "clientes_detalle_remision"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_procesar_ordenes_de_carga",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "clientes_cabeza_remision"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_recorrer_documentos_listado_productos",
+      "declared_local_candidates": [
+        "v_id"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "PROCEDURE:sp_resumenDevoluciones",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentas",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentasCategorias",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentasCliente",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentasHoras",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentasProductos",
+      "declared_local_candidates": [
+        "fechaMenorCantidad"
+      ],
+      "remaining_tokens": [
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "nombreUsuario",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentasUsuario",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumenVentasVendedor",
+      "declared_local_candidates": [
+        "_cantidadVendidaMa",
+        "fechaMenorCantidad",
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "_cantidadVendidaMe",
+        "_desc",
+        "date_range",
+        "fechaMayorCantidad",
+        "numTotal"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumen_cuentas_por_cobrar",
+      "declared_local_candidates": [
+        "nombreUsuario",
+        "numCreditos"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "ArrPrdQry2",
+        "ArrPrdQry3",
+        "ArrPrdQry4",
+        "_desc"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumen_cuentas_por_cobrar_por_cliente",
+      "declared_local_candidates": [
+        "nombreUsuario",
+        "numCreditos"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "ArrPrdQry2",
+        "ArrPrdQry3",
+        "ArrPrdQry4",
+        "_desc"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumen_cuentas_por_pagar",
+      "declared_local_candidates": [
+        "nombreUsuario",
+        "numCreditos"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "ArrPrdQry2",
+        "ArrPrdQry3",
+        "ArrPrdQry4",
+        "_desc"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumen_cuentas_por_pagar_proveedor",
+      "declared_local_candidates": [
+        "nombreUsuario",
+        "numCreditos"
+      ],
+      "remaining_tokens": [
+        "ArrPrdQry",
+        "ArrPrdQry2",
+        "ArrPrdQry3",
+        "ArrPrdQry4",
+        "_desc"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_resumen_movimientos_cuentas",
+      "declared_local_candidates": [
+        "nombreUsuario"
+      ],
+      "remaining_tokens": [
+        "_desc",
+        "date_range",
+        "debitoTotal",
+        "moviCuenta",
+        "resumenCnt"
+      ]
+    },
+    {
+      "object": "PROCEDURE:sp_trasladar_Producto",
+      "declared_local_candidates": [
+        "v_cant_actual_origen",
+        "v_existe_bodega_destino",
+        "v_existe_bodega_origen",
+        "v_existe_producto_destino"
+      ],
+      "remaining_tokens": [
+        "bodegas"
+      ]
+    },
+    {
+      "object": "PROCEDURE:updateFechaVentas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ventastemp"
+      ]
+    },
+    {
+      "object": "TRIGGER:auxiliar_Creacion_inicial_productos_AFTER_INSERT",
+      "declared_local_candidates": [
+        "_idbodega"
+      ],
+      "remaining_tokens": [
+        "_cuentaCat",
+        "_idCategoria",
+        "_idMarca",
+        "_idPresentacion",
+        "_idexistencia",
+        "countLetra",
+        "count_prd"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_bodegas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_categorias",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_inventario_ingreso_auxiliar",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_marcas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_mst_producto_existencias",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_mst_servicios_costos",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:before_update_inv_producto",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:cajas_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:cnt_cuenta_AFTER_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:contadores_BEFORE_INSERT",
+      "declared_local_candidates": [
+        "cont",
+        "cont2"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "TRIGGER:corte_de_caja_AFTER_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:corte_de_caja_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:corte_de_caja_parcial_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:documentos_BEFORE_INSERT",
+      "declared_local_candidates": [
+        "idCont",
+        "idEmpleado",
+        "numContadores"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "TRIGGER:documentos_BEFORE_UPDATE",
+      "declared_local_candidates": [
+        "BASERET",
+        "PORCRETCOMPRA",
+        "idCont",
+        "numContadores"
+      ],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:documentos_clientes_AFTER_UPDATE",
+      "declared_local_candidates": [
+        "id_urs"
+      ],
+      "remaining_tokens": [
+        "ON",
+        "numRepeto"
+      ]
+    },
+    {
+      "object": "TRIGGER:documentos_listado_productos_AFTER_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:documentos_listado_productos_BEFORE_INSERT",
+      "declared_local_candidates": [
+        "_nombreActividad",
+        "totalDescuentos"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "TRIGGER:documentos_pagos_AFTER_INSERT",
+      "declared_local_candidates": [
+        "nombrePago",
+        "tipoDocumento"
+      ],
+      "remaining_tokens": []
+    },
+    {
+      "object": "TRIGGER:flags_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:inv_bodegas_AFTER_INSERT",
+      "declared_local_candidates": [
+        "v_init_lock"
+      ],
+      "remaining_tokens": [
+        "id"
+      ]
+    },
+    {
+      "object": "TRIGGER:inv_descuentos_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:inv_descuentos_actividad_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:inv_mst_producto_AFTER_INSERT",
+      "declared_local_candidates": [
+        "v_id",
+        "v_init_lock"
+      ],
+      "remaining_tokens": [
+        "id"
+      ]
+    },
+    {
+      "object": "TRIGGER:inv_mst_producto_images_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:inv_mst_producto_precios_BEFORE_UPDATE",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:trg_inv_mst_servicios_update",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:trg_inv_mst_tipos_servicios_update",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "TRIGGER:trg_inv_mst_tipos_vehiculos_update",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "ON"
+      ]
+    },
+    {
+      "object": "VIEW:vw_cnt_operacion_prestablecidas_cuentas_con_saldo",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "saldoporcuenta"
+      ]
+    },
+    {
+      "object": "VIEW:vw_cuentas_cajas_asignadas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "cuentas"
+      ]
+    },
+    {
+      "object": "VIEW:vw_cuentas_gasto_asignadas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "cuentas"
+      ]
+    },
+    {
+      "object": "VIEW:vw_inv_categorias_vendidos",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "categoriasvendidas"
+      ]
+    },
+    {
+      "object": "VIEW:vw_mst_per_empleados_vendedores_con_ventas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "arrvendedor"
+      ]
+    },
+    {
+      "object": "VIEW:vw_usuario_con_ventas",
+      "declared_local_candidates": [],
+      "remaining_tokens": [
+        "arrvendedor"
+      ]
+    }
+  ]
+}
