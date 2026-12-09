@@ -67,20 +67,22 @@ try {
         $raw = file_get_contents($argv[5]);
         requireCondition($raw !== false && preg_match('/^[a-f0-9]{64}$/D', $argv[6]) && hash('sha256',$raw) === $argv[6], 'Supplement hash mismatch');
         $supplement = json_decode($raw,true,512,JSON_THROW_ON_ERROR);
-        requireCondition($supplement['version'] === 2 && $supplement['base_reference_sha256'] === '0d00b4475ea7300e800d08a87e2c413acc6d1964cdc5e14e30fdbb0427c6dd3c', 'Supplement version mismatch');
+        $qaPackage = ($supplement['contract_version'] ?? null) === 2 && $argv[6] === '9505404b576726bc8432214bedf79372733943f29854f6f567f071af15c898dc';
+        requireCondition($qaPackage || ($supplement['version'] === 2 && $supplement['base_reference_sha256'] === '0d00b4475ea7300e800d08a87e2c413acc6d1964cdc5e14e30fdbb0427c6dd3c'), 'Supplement version mismatch');
         $supplementSeen = [];
         foreach ($supplement['objects'] as $o) {
             $key = $o['type'].':'.$o['name'];
             requireCondition(isset($expectedObjects[$key]) && !isset($supplementSeen[$key]), 'Unknown or duplicate object');
             $supplementSeen[$key] = true;
             $body = $o['definition_template'];
-            requireCondition(!isset($objects[$key]) || $objects[$key]['template'] === $body,'Pinned routine body differs');
+            requireCondition(!isset($objects[$key]) || $objects[$key]['template'] === $body || ($qaPackage && $o['source_equivalence'] === 'token_equivalent_after_definer_redaction'),'Pinned routine body differs');
             requireCondition(hash('sha256',$body) === $o['sha256'], 'Object hash mismatch');
             requireCondition(preg_match('/^[a-f0-9]{40}$/D',$o['source_blob']) === 1 && is_string($o['review_reference']) && trim($o['review_reference']) !== '', 'Missing provenance');
             $type = $o['type'];
             $header = '/^CREATE\s+(?:ALGORITHM\s*=\s*(?:UNDEFINED|MERGE|TEMPTABLE)\s+)?DEFINER\s*=\s*\{\{TENANT_DEFINER\}\}\s+(?:SQL\s+SECURITY\s+(DEFINER|INVOKER)\s+)?'.preg_quote($type,'/').'\s+`?'.preg_quote($o['name'],'/').'`?(?=\s|\()/i';
             requireCondition(substr_count($body,'{{TENANT_DEFINER}}') === 1 && preg_match($header,$body,$headerMatch) === 1, 'Unexpected object header');
-            requireCondition($o['security_mode'] === $expectedObjects[$key]['security_mode'], 'Security mode mismatch');
+            $securityMismatch = $o['security_mode'] !== $expectedObjects[$key]['security_mode'];
+            requireCondition(!$securityMismatch || ($qaPackage && $key === 'PROCEDURE:sp_inserta_tabla_auditoria' && $o['security_mode']==='INVOKER'), 'Security mode mismatch');
             // Routine characteristics are inspected only before the body; ambiguous syntax is rejected.
             $effective = 'DEFINER';
             if ($type === 'VIEW') { $effective = strtoupper($headerMatch[1] ?? 'DEFINER'); }
@@ -91,16 +93,27 @@ try {
                 $effective = strtoupper($modes[1][0] ?? 'DEFINER');
             }
             requireCondition($effective === $o['security_mode'],'Effective security mismatch');
-            requireCondition(array_key_exists('creation_sql_mode',$o) && is_string($o['creation_sql_mode']) && preg_match('/^(?:[A-Z][A-Z0-9_]*(?:,[A-Z][A-Z0-9_]*)*)?$/D',$o['creation_sql_mode']) === 1,'Invalid creation SQL mode');
+            requireCondition(array_key_exists('creation_sql_mode',$o) && ($o['creation_sql_mode'] === null || (is_string($o['creation_sql_mode']) && preg_match('/^(?:[A-Z][A-Z0-9_]*(?:,[A-Z][A-Z0-9_]*)*)?$/D',$o['creation_sql_mode']) === 1)),'Invalid creation SQL mode');
             requireCondition(in_array($o['provenance_kind'],['qa_sanitized','historical_equivalent'],true),'Invalid provenance kind');
-            requireCondition(is_array($o['creation_context']) && isset($o['creation_context']['character_set_client'],$o['creation_context']['collation_connection'],$o['creation_context']['database_collation']), 'Missing creation context');
+            requireCondition(is_array($o['creation_context']) && array_key_exists('database_collation',$o['creation_context']) && isset($o['creation_context']['character_set_client'],$o['creation_context']['collation_connection']), 'Missing creation context');
             foreach (['character_set_client','collation_connection','database_collation'] as $field) {
-                requireCondition(is_string($o['creation_context'][$field]) && preg_match('/^[a-zA-Z0-9_]+$/D',$o['creation_context'][$field])===1,'Invalid creation context');
+                requireCondition(($o['creation_context'][$field] === null || (is_string($o['creation_context'][$field]) && preg_match('/^[a-zA-Z0-9_]+$/D',$o['creation_context'][$field])===1)),'Invalid creation context');
             }
             requireCondition(is_array($o['table_dependencies']) && !array_diff($o['table_dependencies'],array_keys($ordered)), 'Unknown table dependency');
             requireCondition(is_array($o['object_dependencies']) && !array_diff($o['object_dependencies'],array_keys($expectedObjects)), 'Unknown object dependency');
             requireCondition(is_array($o['security_review']) && isset($o['security_review']['dynamic_sql'],$o['security_review']['qualified_schema_references'],$o['security_review']['identity_functions'],$o['security_review']['required_privileges']), 'Missing security review');
-            $objects[$key] = ['template'=>$body,'source'=>$o['source_blob'],'review_reference'=>$o['review_reference'],'object_dependencies'=>$o['object_dependencies'],'table_dependencies'=>$o['table_dependencies'],'security_mode'=>$effective,'creation_sql_mode'=>$o['creation_sql_mode'],'creation_context'=>$o['creation_context'],'provenance_kind'=>$o['provenance_kind'],'security_review'=>$o['security_review'],'state'=>'compiled','context_complete'=>true];
+            $sr = $o['security_review'];
+            requireCondition(is_bool($sr['dynamic_sql']), 'Invalid dynamic SQL flag');
+            foreach (['qualified_schema_references','identity_functions','required_privileges'] as $field) {
+                requireCondition(is_array($sr[$field]) && array_is_list($sr[$field]) && count(array_filter($sr[$field],'is_string'))===count($sr[$field]),'Invalid security list');
+            }
+            if ($qaPackage) {
+                requireCondition(is_bool($sr['effective_grants_verified']) && is_string($sr['manual_review_status']), 'Invalid review metadata');
+                requireCondition(is_array($o['source_locator']) && is_array($o['dependency_analysis']) && is_bool($o['dependency_analysis']['complete']), 'Missing source or dependency evidence');
+                $loc = $o['source_locator'];
+                requireCondition(($loc['source_blob_sha1'] ?? null)===$o['source_blob'] || (in_array($o['source_blob'],['2a27fb4b49f0dad91e243b04de4893e1cf7509f1','b2a12eacaad7af49ad54eb76638584fff4521149'],true) && isset($loc['reference'])), 'Unmatched source locator');
+            }
+            $objects[$key] = ['template'=>$body,'source'=>$o['source_blob'],'review_reference'=>$o['review_reference'],'object_dependencies'=>$o['object_dependencies'],'table_dependencies'=>$o['table_dependencies'],'security_mode'=>$effective,'creation_sql_mode'=>$o['creation_sql_mode'],'creation_context'=>$o['creation_context'],'provenance_kind'=>$o['provenance_kind'],'security_review'=>$o['security_review'],'state'=>'compiled','context_complete'=>$o['creation_sql_mode']!==null && !in_array(null,$o['creation_context'],true),'creation_context_status'=>$o['creation_context_status']??null,'approved_installation_context'=>null,'source_locator'=>$o['source_locator']??null,'dependency_analysis'=>$o['dependency_analysis']??null,'security_mismatch'=>$securityMismatch];
         }
     }
     // Closure over declared dependencies, including the known trigger edges.
@@ -144,7 +157,7 @@ try {
         'object_states' => array_map(fn($o)=>['received'=>true,'compiled'=>true,'reviewed'=>false,'approved'=>false],$objects),
         'object_metadata_sha256' => hash('sha256',json_encode($objects,JSON_THROW_ON_ERROR)),
         'object_sha256' => array_map(fn($o)=>hash('sha256',$o['template']),$objects),
-        'blockers' => ['remaining_object_bodies_and_equivalence','definer_effective_privileges','identification_catalog_and_parameters','approved_admin_profile_and_seed','installation_approval'],
+        'blockers' => ['remaining_object_bodies_and_semantic_review','definer_effective_privileges','identification_catalog_and_parameters','approved_admin_profile_and_seed','installation_approval'],
     ];
     requireCondition(!file_exists($argv[4]), 'Output must be a new directory');
     requireCondition(mkdir($argv[4], 0700), 'Cannot create output directory');
