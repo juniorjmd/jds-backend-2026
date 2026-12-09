@@ -68,10 +68,13 @@ try {
         requireCondition($raw !== false && preg_match('/^[a-f0-9]{64}$/D', $argv[6]) && hash('sha256',$raw) === $argv[6], 'Supplement hash mismatch');
         $supplement = json_decode($raw,true,512,JSON_THROW_ON_ERROR);
         requireCondition($supplement['version'] === 2 && $supplement['base_reference_sha256'] === '0d00b4475ea7300e800d08a87e2c413acc6d1964cdc5e14e30fdbb0427c6dd3c', 'Supplement version mismatch');
+        $supplementSeen = [];
         foreach ($supplement['objects'] as $o) {
             $key = $o['type'].':'.$o['name'];
-            requireCondition(isset($expectedObjects[$key]) && !isset($objects[$key]), 'Unknown or duplicate object');
+            requireCondition(isset($expectedObjects[$key]) && !isset($supplementSeen[$key]), 'Unknown or duplicate object');
+            $supplementSeen[$key] = true;
             $body = $o['definition_template'];
+            requireCondition(!isset($objects[$key]) || $objects[$key]['template'] === $body,'Pinned routine body differs');
             requireCondition(hash('sha256',$body) === $o['sha256'], 'Object hash mismatch');
             requireCondition(preg_match('/^[a-f0-9]{40}$/D',$o['source_blob']) === 1 && is_string($o['review_reference']) && trim($o['review_reference']) !== '', 'Missing provenance');
             $type = $o['type'];
