@@ -13,6 +13,8 @@ try {
         $hashes = array_map(fn($v)=>hash('sha256',is_array($v)?$v['template']:$v),$data);
         if ($hashes !== $m[$field]) { throw new RuntimeException('Artifact hash mismatch'); }
     }
+    $objects = json_decode(file_get_contents($dir.'/object-templates.json'),true,512,JSON_THROW_ON_ERROR);
+    if (hash('sha256',json_encode($objects,JSON_THROW_ON_ERROR)) !== $m['object_metadata_sha256']) { throw new RuntimeException('Object metadata hash mismatch'); }
     $e = json_decode(file_get_contents($argv[3]),true,512,JSON_THROW_ON_ERROR);
     if ($e['target'] !== $m['target'] || $e['manifest_sha256'] !== $argv[2]) { throw new RuntimeException('Evidence target mismatch'); }
     $counts = $e['observed_counts'];
