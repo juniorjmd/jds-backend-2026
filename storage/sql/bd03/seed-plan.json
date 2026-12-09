@@ -1,0 +1,49 @@
+{
+  "status": "blocked_pending_approval",
+  "catalogs": {
+    "estado_registro": [
+      {
+        "id": 1,
+        "estado": "A",
+        "nombre_estado": "Activo"
+      },
+      {
+        "id": 2,
+        "estado": "I",
+        "nombre_estado": "Inactivo"
+      }
+    ],
+    "recurso_tipo": [
+      {
+        "idtipoRecurso": 14,
+        "nombre_recurso": "menu"
+      }
+    ],
+    "identification": {
+      "status": "blocked",
+      "parameters": [
+        "ID_TIPO_ID_CEDULA",
+        "ID_TIPO_ID_NIT"
+      ]
+    },
+    "resources": {
+      "source": "pinned inventory permission_catalog",
+      "grant": "explicit PO approval required"
+    }
+  },
+  "administrator": {
+    "status": "blocked",
+    "tables": [
+      "mst_per_clientes",
+      "documentos_clientes",
+      "usuarios",
+      "perfiles",
+      "perfil_usuario",
+      "perfil_recurso"
+    ],
+    "secret": "generated locally, never committed",
+    "sessions": "empty",
+    "mapping": "approved identification and coherent synthetic person identity required"
+  },
+  "source": "COP-ORQ-ME-008-002 and COP-ORQ-ME-009-005; no invented IDs"
+}
