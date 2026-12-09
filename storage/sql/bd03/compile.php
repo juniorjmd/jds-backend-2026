@@ -74,7 +74,7 @@ try {
             $body = $o['definition_template'];
             requireCondition(hash('sha256',$body) === $o['sha256'], 'Object hash mismatch');
             requireCondition(preg_match('/^[a-f0-9]{40}$/D',$o['source_blob']) === 1 && is_string($o['review_reference']) && trim($o['review_reference']) !== '', 'Missing provenance');
-            requireCondition(substr_count($body,'{{TENANT_DEFINER}}') === 1 && preg_match('/^CREATE\s+DEFINER\s*=\s*\{\{TENANT_DEFINER\}\}\s+'.preg_quote($o['type'],'/').'\s+`?'.preg_quote($o['name'],'/').'`?(?=\s|\()/i',$body) === 1, 'Unexpected object header');
+            requireCondition(substr_count($body,'{{TENANT_DEFINER}}') === 1 && preg_match('/^CREATE\s+DEFINER\s*=\s*\{\{TENANT_DEFINER\}\}\s+(?:SQL\s+SECURITY\s+(?:DEFINER|INVOKER)\s+)?'.preg_quote($o['type'],'/').'\s+`?'.preg_quote($o['name'],'/').'`?(?=\s|\()/i',$body) === 1, 'Unexpected object header');
             requireCondition($o['security_mode'] === $expectedObjects[$key]['security_mode'], 'Security mode mismatch');
             requireCondition(!array_diff($o['table_dependencies'],array_keys($ordered)), 'Unknown table dependency');
             requireCondition(!array_diff($o['object_dependencies'],array_keys($expectedObjects)), 'Unknown object dependency');
