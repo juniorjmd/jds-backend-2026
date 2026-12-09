@@ -15,6 +15,10 @@ try {
     demand($raw!==false && hash('sha256',$raw)===$argv[2],'Manifest mismatch');
     $m=json_decode($raw,true,512,JSON_THROW_ON_ERROR);
     demand($m['target']===['database'=>'jds_carwash_ux','tenant'=>'empresa-ux','port'=>3307],'Wrong target');
+    $tables=readJson($dir.'/tables.json');
+    $objects=readJson($dir.'/object-templates.json');
+    demand(array_map(fn($v)=>hash('sha256',$v),$tables)===$m['table_sha256'],'Table integrity mismatch');
+    demand(hash('sha256',json_encode($objects,JSON_THROW_ON_ERROR))===$m['object_metadata_sha256'],'Object metadata mismatch');
     // Deliberately fail before any connection: approval integration is not yet authorized.
     demand($m['status']==='APPROVED_FOR_INSTALLATION' && empty($m['pending_objects']) && empty($m['blockers']),'Installation blocked');
     throw new RuntimeException('Independent approval verification and seed contract not implemented; connection disabled');
@@ -47,4 +51,41 @@ function preflight(PDO $db): void { demand(array_sum(inspectTarget($db))===0,'RE
 function postflight(PDO $db,array $expected): void {
     demand(inspectTarget($db)===$expected,'Postflight count mismatch; isolate target');
     demand((int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE<>'InnoDB'")->fetchColumn()===0,'Non-InnoDB table');
+}
+
+/** Candidate integration primitives; CLI remains disabled until trusted approval is provisioned. */
+function verifyApproval(string $payload,string $signature,string $trustedPublicKey,string $manifestHash): array {
+    demand(openssl_verify($payload,$signature,$trustedPublicKey,OPENSSL_ALGO_SHA256)===1,'Invalid independent approval');
+    $a=json_decode($payload,true,512,JSON_THROW_ON_ERROR);
+    demand($a['manifest_sha256']===$manifestHash && $a['target']===['database'=>'jds_carwash_ux','tenant'=>'empresa-ux','port'=>3307],'Approval binding mismatch');
+    demand($a['purpose']==='BD03_QA_INSTALL' && is_int($a['expires_at']) && $a['expires_at']>time(),'Approval expired or wrong purpose');
+    return $a;
+}
+function renderObject(array $object,array $approved,string $owner,string $host): string {
+    demand(preg_match('/^[A-Za-z0-9_]+$/D',$owner)===1 && in_array($host,['localhost','127.0.0.1'],true),'Invalid dedicated owner identity');
+    $sql=$object['template'];
+    demand(substr_count($sql,'{{TENANT_DEFINER}}')===1,'Invalid owner marker');
+    $sql=str_replace('{{TENANT_DEFINER}}',"`".$owner."`@`".$host."`",$sql);
+    foreach (['ID_TIPO_DOCUMENTO_FILTER','ID_DOCUMENTO_APERTURA_CAJA','ID_EMPLEADO_FALLBACK_SIN_RELACION'] as $marker) {
+        if (str_contains($sql,'{{'.$marker.'}}')) {
+            demand(isset($approved[$marker]) && is_int($approved[$marker]) && $approved[$marker]>0,'Unresolved approved identifier');
+            $sql=str_replace('{{'.$marker.'}}',(string)$approved[$marker],$sql);
+        }
+    }
+    demand(!str_contains($sql,'{{'),'Unresolved marker');
+    return $sql;
+}
+function connectInstaller(string $user,string $password): PDO {
+    demand($user!=='' && strtolower($user)!=='root' && $password!=='','Dedicated installer required');
+    return new PDO('mysql:host=127.0.0.1;port=3307;dbname=jds_carwash_ux;charset=utf8mb4',$user,$password,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::MYSQL_ATTR_MULTI_STATEMENTS=>false]);
+}
+function applyCreationContext(PDO $db,array $context): void {
+    foreach (['character_set_client','collation_connection','database_collation'] as $key) {
+        demand(isset($context[$key]) && is_string($context[$key]) && preg_match('/^[A-Za-z0-9_]+$/D',$context[$key])===1,'Unapproved creation context');
+    }
+    demand(isset($context['sql_mode']) && is_string($context['sql_mode']) && preg_match('/^(?:[A-Z][A-Z0-9_]*(?:,[A-Z][A-Z0-9_]*)*)?$/D',$context['sql_mode'])===1,'Unapproved SQL mode');
+    demand($db->query('SELECT @@collation_database')->fetchColumn()===$context['database_collation'],'Database collation mismatch');
+    $db->exec('SET SESSION sql_mode='.$db->quote($context['sql_mode']));
+    $db->exec('SET SESSION character_set_client='.$db->quote($context['character_set_client']));
+    $db->exec('SET SESSION collation_connection='.$db->quote($context['collation_connection']));
 }
