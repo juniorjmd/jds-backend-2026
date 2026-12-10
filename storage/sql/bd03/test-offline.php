@@ -9,6 +9,7 @@ $tables=[
  'usuarios'=>"CREATE TABLE `usuarios` (\n `id` varchar(32) NOT NULL\n) ENGINE=InnoDB",
  'perfiles'=>"CREATE TABLE `perfiles` (\n `codigo` varchar(32) NOT NULL\n) ENGINE=InnoDB",
  'perfil_usuario'=>"CREATE TABLE `perfil_usuario` (\n `usuario_id` varchar(32) NOT NULL,\n `perfil_id` varchar(32) NOT NULL\n) ENGINE=InnoDB",
+ 'perfil_recurso'=>"CREATE TABLE `perfil_recurso` (\n `perfil_id` varchar(32) NOT NULL,\n `recurso_id` varchar(32) NOT NULL\n) ENGINE=InnoDB",
 ];
 $row=['table'=>'estado_registro','values'=>['id'=>1,'estado'=>'A']];
 $adminRows=[
@@ -20,7 +21,10 @@ $seed=['status'=>'approved','technical_admin'=>[
  'user_id'=>'qa-admin','profile'=>'technical_admin','operational_privileges'=>[],
  'user_reference'=>['table'=>'usuarios','column'=>'id','value'=>'qa-admin'],
  'profile_reference'=>['table'=>'perfiles','column'=>'codigo','value'=>'technical_admin'],
- 'relation_references'=>[['table'=>'perfil_usuario','user_column'=>'usuario_id','profile_column'=>'perfil_id','columns'=>['usuario_id'=>'qa-admin','perfil_id'=>'technical_admin']]],
+ 'relation_references'=>[
+  ['table'=>'perfil_usuario','user_column'=>'usuario_id','profile_column'=>'perfil_id','columns'=>['usuario_id'=>'qa-admin','perfil_id'=>'technical_admin']],
+  ['table'=>'perfil_recurso','user_column'=>'perfil_id','profile_column'=>'perfil_id','expect_absent'=>true,'columns'=>['perfil_id'=>'technical_admin']],
+ ],
 ],'rows'=>array_merge([$row],$adminRows)];
 $s=prepareSeed($seed,$tables);
 test(count($s)===4 && $s[0]['params']===['A',1]);
@@ -43,6 +47,7 @@ rejects(fn()=>prepareSeed(['status'=>'approved','technical_admin'=>['user_id'=>'
 $missingReference=$seed; $missingReference['technical_admin']['relation_references']=[['table'=>'perfil_usuario','column'=>'usuario_id','value'=>'missing']]; rejects(fn()=>prepareSeed($missingReference,$tables));
 $missingColumn=$seed; $missingColumn['technical_admin']['relation_references']=[['table'=>'perfil_usuario','user_column'=>'missing','profile_column'=>'perfil_id','columns'=>['missing'=>'qa-admin','perfil_id'=>'technical_admin']]]; rejects(fn()=>prepareSeed($missingColumn,$tables));
 $nullReference=$seed; $nullReference['technical_admin']['relation_references']=[['table'=>'perfil_usuario','user_column'=>'usuario_id','profile_column'=>'perfil_id','columns'=>['usuario_id'=>'qa-admin','perfil_id'=>null]]]; rejects(fn()=>prepareSeed($nullReference,$tables));
+$arbitraryRelation=$seed; $arbitraryRelation['technical_admin']['relation_references']=[['table'=>'estado_registro','user_column'=>'id','profile_column'=>'id','columns'=>['id'=>'technical_admin']]]; rejects(fn()=>prepareSeed($arbitraryRelation,$tables));
 $installer=['role'=>'installer','user'=>'bd03_installer','host'=>'localhost'];
 $definer=['role'=>'definer','user'=>'bd03_definer','host'=>'localhost'];
 $runtime=['role'=>'runtime','user'=>'bd03_runtime','host'=>'localhost'];
@@ -53,8 +58,11 @@ $matrix=['status'=>'approved','roles'=>[
 ]];
 validateIdentitySeparation($installer,$definer,$runtime);
 validatePrivilegeMatrix($matrix,$definer,$target,$installer,$runtime);
-rejects(fn()=>verifyInstallationBundle(['artifact_sha256'=>array_fill_keys(['seed','context','plan','grants','owner','installer','runtime','exclusions'],'')],[]));
-$bundleFiles=array_fill_keys(['seed','context','plan','grants','owner','installer','runtime','exclusions','evidence','evidence_signature'],'signed');
+test(requiredPrivileges(['VIEW:x'=>['template'=>'CREATE DEFINER = `owner` VIEW x AS SELECT 1','security_review'=>['required_privileges'=>['SELECT:usuarios']]]])['VIEW:x']['role']==='definer');
+test(count(partitionCreationSteps([['id'=>'VIEW:x','sql'=>'CREATE DEFINER = `owner` VIEW x AS SELECT 1','sha256'=>'x','phase'=>'dba']],$installer,$definer)['dba'])===1);
+rejects(fn()=>partitionCreationSteps([['id'=>'VIEW:x','sql'=>'CREATE DEFINER = `owner` VIEW x AS SELECT 1','sha256'=>'x','phase'=>'installer']],$installer,$definer));
+rejects(fn()=>verifyInstallationBundle(['artifact_sha256'=>array_fill_keys(['seed','context','plan','grants','owner','installer','runtime','exclusions','evidence','evidence_signature','evidence_public_key'],'')],[]));
+$bundleFiles=array_fill_keys(['seed','context','plan','grants','owner','installer','runtime','exclusions','evidence','evidence_signature','evidence_public_key'],'signed');
 $bundleApproval=['artifact_sha256'=>array_fill_keys(array_keys($bundleFiles),hash('sha256','signed'))];
 verifyInstallationBundle($bundleApproval,$bundleFiles);
 $missingInstaller=$bundleApproval; unset($missingInstaller['artifact_sha256']['installer']); rejects(fn()=>verifyInstallationBundle($missingInstaller,$bundleFiles));
@@ -64,6 +72,7 @@ test(postflightObjectKeys(['VIEW:a'=>[]],['VIEW:missing'],['VIEW:missing'])===['
 rejects(fn()=>postflightObjectKeys(['VIEW:a'=>[]],['VIEW:missing']));
 test(requiredPrivileges(['VIEW:excluded'=>['security_review'=>['required_privileges'=>['SELECT:usuarios']]]],['VIEW:excluded'])===[]);
 test(normalizeSql("SELECT  'literal  with   spaces' AS `x`")!==normalizeSql("SELECT 'literal with spaces' AS `x`"));
+test(normalizeSql("SELECT 1 -- comment\n + 2")!==normalizeSql("SELECT 1 -- comment + 2"));
 test(privilegeDescriptor('EXECUTE:PROCEDURE:sp_login')['type']==='ROUTINE');
 test(postflightExpectedCounts(['tables'=>1,'views'=>2,'routines'=>3,'triggers'=>1],['VIEW:excluded','FUNCTION:excluded'])===['tables'=>1,'views'=>1,'routines'=>2,'triggers'=>1]);
 rejects(fn()=>postflightExpectedCounts(['views'=>0],['VIEW:excluded']));
@@ -105,7 +114,8 @@ try {
 } finally {fclose($handle);unlink($p);}
 $evidencePayload=json_encode([
  'manifest_sha256'=>str_repeat('a',64),'target'=>$target,'nonce'=>str_repeat('c',64),
- 'expires_at'=>time()+300,'phase'=>'BD03_QA_VERIFICATION',
+ 'expires_at'=>time()+300,'issued_at'=>time(),'phase'=>'BD03_QA_PREINSTALL','issuer'=>'seg-qa','candidate_sha256'=>str_repeat('a',64),
+ 'accounts'=>['installer=bd03_installer@localhost','definer=bd03_definer@localhost','runtime=bd03_runtime@localhost'],
  'privileges'=>['status'=>'verified','tuples'=>expectedPrivilegeTuples($matrix,$target,$installer,$definer,$runtime)],
  'dba_creation'=>['status'=>'approved','set_user_permanent'=>false,'definer'=>$definer['user'].'@'.$definer['host'],'objects'=>[]],
 ],JSON_THROW_ON_ERROR);
@@ -118,4 +128,7 @@ verifyEffectivePrivileges($verifiedEvidence,$target,[], $matrix,$installer,$defi
 verifyDbaCreationEvidence($verifiedEvidence,[], $definer);
 test(true);
 rejects(fn()=>verifyIndependentEvidence($evidencePayload,'invalid',$keyDetails['key'],str_repeat('a',64),$target));
+$legacyPayload=json_encode(['manifest_sha256'=>str_repeat('a',64),'target'=>$target,'nonce'=>str_repeat('d',64),'expires_at'=>time()+300,'phase'=>'BD03_QA_PREINSTALL'],JSON_THROW_ON_ERROR);
+openssl_sign($legacyPayload,$legacySignature,$keyPair,OPENSSL_ALGO_SHA256);
+rejects(fn()=>verifyIndependentEvidence($legacyPayload,$legacySignature,$keyDetails['key'],str_repeat('a',64),$target));
 echo "PASS $n offline assertions\n";
