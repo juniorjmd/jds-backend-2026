@@ -46,17 +46,20 @@ function main(array $argv): void {
 }
 
 // Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
-function installSteps(PDO $db,array $steps,$log): void {
+function installSteps(PDO $db,array $steps,$log,string $manifest): void {
+    demand(preg_match('/^[a-f0-9]{64}$/D',$manifest)===1,'Invalid manifest');
+    demand(ftell($log)===0 && fstat($log)['size']===0,'Existing journal requires recovery review');
+    $prev=$manifest;
     foreach ($steps as $step) {
         demand(is_string($step['sql']) && stepHash($step)===$step['sha256'],'Step integrity mismatch');
-        journal($log,['event'=>'started','id'=>$step['id'],'sha256'=>$step['sha256']]);
+        $prev=appendChainEvent($log,$manifest,$prev,$step,'started');
         try {
             if (isset($step['context'])) applyCreationContext($db,$step['context']);
             if (isset($step['params'])) { $stmt=$db->prepare($step['sql']); $stmt->execute($step['params']); }
             else $db->exec($step['sql']);
-            journal($log,['event'=>'completed','id'=>$step['id'],'sha256'=>$step['sha256']]);
+            $prev=appendChainEvent($log,$manifest,$prev,$step,'completed');
         } catch (Throwable $e) {
-            journal($log,['event'=>'failed','id'=>$step['id'],'sha256'=>$step['sha256']]);
+            $prev=appendChainEvent($log,$manifest,$prev,$step,'failed');
             throw new RuntimeException('RECOVERY_REQUIRED: isolate target; no automatic rollback or resume');
         }
     }
@@ -263,4 +266,11 @@ function verifyJournalChain(array $events, string $manifest, array $steps): arra
         $prev=$hash;
     }
     return ['completed'=>$index,'incomplete'=>$started||$index<count($steps),'automatic_resume'=>false];
+}
+
+function appendChainEvent($log,string $manifest,string $prev,array $step,string $state): string {
+    $event=['manifest'=>$manifest,'prev'=>$prev,'id'=>$step['id'],'step_hash'=>$step['sha256'],'event'=>$state];
+    $event['hash']=hash('sha256',json_encode($event,JSON_THROW_ON_ERROR));
+    journal($log,$event);
+    return $event['hash'];
 }
