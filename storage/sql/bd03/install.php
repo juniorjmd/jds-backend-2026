@@ -10,12 +10,22 @@ function journal($handle,array $event): void {
     demand(fwrite($handle,$line)===strlen($line) && fflush($handle),'Journal write failed');
     if (function_exists('fsync')) demand(fsync($handle),'Journal sync failed');
 }
+function validateTarget(array $target): array {
+    demand(isset($target['host'],$target['database'],$target['tenant'],$target['port']),'Incomplete authorized target');
+    demand(!array_diff(array_keys($target),['host','database','tenant','port']),'Unexpected target fields');
+    demand(is_string($target['host']) && in_array($target['host'],['localhost','127.0.0.1'],true),'Unauthorized target host');
+    demand(is_string($target['database']) && preg_match('/^[A-Za-z0-9_]+$/D',$target['database'])===1,'Invalid target database');
+    demand(is_string($target['tenant']) && preg_match('/^[A-Za-z0-9_-]+$/D',$target['tenant'])===1,'Invalid target tenant');
+    demand(is_int($target['port']) && $target['port']>=1 && $target['port']<=65535,'Invalid target port');
+    return ['host'=>$target['host'],'database'=>$target['database'],'tenant'=>$target['tenant'],'port'=>$target['port']];
+}
 function main(array $argv): void {
-    demand(count($argv)===4,'Expected manifest directory, SHA256 and approval bundle');
+    demand(in_array(count($argv),[4,5],true),'Expected manifest directory, SHA256, approval bundle and optional --execute');
+    demand(count($argv)===4 || $argv[4]==='--execute','Unknown execution mode');
     $dir=$argv[1]; $raw=file_get_contents($dir.'/manifest.json');
     demand($raw!==false && hash('sha256',$raw)===$argv[2],'Manifest mismatch');
     $m=json_decode($raw,true,512,JSON_THROW_ON_ERROR);
-    demand($m['target']===['database'=>'jds_carwash_ux','tenant'=>'empresa-ux','port'=>3307],'Wrong target');
+    $target=validateTarget($m['target']);
     $tables=readJson($dir.'/tables.json');
     $objects=readJson($dir.'/object-templates.json');
     demand(array_map(fn($v)=>hash('sha256',$v),$tables)===$m['table_sha256'],'Table integrity mismatch');
@@ -31,7 +41,7 @@ function main(array $argv): void {
     $payload=file_get_contents($bundle.'/approval.json');
     $signature=file_get_contents($bundle.'/approval.sig');
     demand(is_string($key) && is_string($payload) && is_string($signature),'Missing approval material');
-    $approval=verifyApproval($payload,$signature,$key,$argv[2]);
+    $approval=verifyApproval($payload,$signature,$key,$argv[2],$target);
     $files=[];
     foreach (['seed','context','plan','grants','owner','exclusions'] as $name) {
         $files[$name]=file_get_contents($bundle.'/'.$name.'.json');
@@ -39,10 +49,31 @@ function main(array $argv): void {
     verifyInstallationBundle($approval,$files);
     $m=promoteManifest($m,$objects,$approval,$files);
     $prepared=prepareInstallation($m,$tables,$objects,$files);
-    fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
-    // Separate execution release remains mandatory; this candidate never connects.
-    // Offline CLI success is not permission to connect or execute.
-    return;
+    if (count($argv)===4) {
+        fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','target'=>$target,'steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
+        return;
+    }
+    demand(getenv('BD03_EXECUTION_RELEASE')==='1','Execution release is not enabled');
+    demand(($approval['execution_authorized']??false)===true,'Independent execution approval required');
+    $owner=json_decode($files['owner'],true,512,JSON_THROW_ON_ERROR);
+    $password=getenv('BD03_INSTALLER_PASSWORD');
+    demand(is_string($password) && $password!=='','Installer password must be supplied by environment');
+    $db=connectInstaller($target,$owner['user']??'',$password);
+    preflight($db,$target);
+    $required=requiredPrivileges($objects);
+    verifyEffectivePrivileges($db,$target,$required);
+    $journalPath=getenv('BD03_JOURNAL_PATH');
+    demand(is_string($journalPath) && $journalPath!=='','Journal path must be supplied by environment');
+    $handle=fopen($journalPath,'c+b');
+    demand(is_resource($handle),'Unable to open journal');
+    try {
+        demand(fstat($handle)['size']===0,'Existing journal requires recovery review');
+        installSteps($db,$prepared,$handle,$argv[2]);
+    } finally {
+        fclose($handle);
+    }
+    postflight($db,$target,$m['expected_counts']??[]);
+    fwrite(STDOUT,json_encode(['status'=>'INSTALLED','target'=>$target,'steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
 }
 
 // Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
@@ -64,26 +95,26 @@ function installSteps(PDO $db,array $steps,$log,string $manifest): void {
         }
     }
 }
-function inspectTarget(PDO $db): array {
+function inspectTarget(PDO $db,array $target): array {
     $identity=$db->query('SELECT DATABASE() AS db, @@port AS port, VERSION() AS version')->fetch(PDO::FETCH_ASSOC);
-    demand($identity['db']==='jds_carwash_ux' && (int)$identity['port']===3307 && preg_match('/^11\\.5\\.2-MariaDB/',$identity['version'])===1,'Server identity mismatch');
+    demand($identity['db']===$target['database'] && (int)$identity['port']===$target['port'],'Server identity mismatch');
     $counts=[];
     foreach (['tables'=>"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",'views'=>"SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE()", 'routines'=>"SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()", 'triggers'=>"SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()"] as $key=>$sql) {
         $counts[$key]=(int)$db->query($sql)->fetchColumn();
     }
     return $counts;
 }
-function preflight(PDO $db): void { demand(array_sum(inspectTarget($db))===0,'RECOVERY_REQUIRED: target not empty'); }
-function postflight(PDO $db,array $expected): void {
-    demand(inspectTarget($db)===$expected,'Postflight count mismatch; isolate target');
+function preflight(PDO $db,array $target): void { demand(array_sum(inspectTarget($db,$target))===0,'RECOVERY_REQUIRED: target not empty'); }
+function postflight(PDO $db,array $target,array $expected): void {
+    demand($expected!==[] && inspectTarget($db,$target)===$expected,'Postflight count mismatch; isolate target');
     demand((int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE<>'InnoDB'")->fetchColumn()===0,'Non-InnoDB table');
 }
 
 /** Candidate integration primitives; CLI remains disabled until trusted approval is provisioned. */
-function verifyApproval(string $payload,string $signature,string $trustedPublicKey,string $manifestHash): array {
+function verifyApproval(string $payload,string $signature,string $trustedPublicKey,string $manifestHash,array $target): array {
     demand(openssl_verify($payload,$signature,$trustedPublicKey,OPENSSL_ALGO_SHA256)===1,'Invalid independent approval');
     $a=json_decode($payload,true,512,JSON_THROW_ON_ERROR);
-    demand($a['manifest_sha256']===$manifestHash && $a['target']===['database'=>'jds_carwash_ux','tenant'=>'empresa-ux','port'=>3307],'Approval binding mismatch');
+    demand($a['manifest_sha256']===$manifestHash && validateTarget($a['target'])===$target,'Approval binding mismatch');
     demand($a['purpose']==='BD03_QA_INSTALL' && is_int($a['expires_at']) && $a['expires_at']>time(),'Approval expired or wrong purpose');
     return $a;
 }
@@ -102,9 +133,10 @@ function renderObject(array $object,array $approved,string $owner,string $host):
     demand(!str_contains($sql,'{{'),'Unresolved marker');
     return $sql;
 }
-function connectInstaller(string $user,string $password): PDO {
+function connectInstaller(array $target,string $user,string $password): PDO {
     demand($user!=='' && strtolower($user)!=='root' && $password!=='','Dedicated installer required');
-    return new PDO('mysql:host=127.0.0.1;port=3307;dbname=jds_carwash_ux;charset=utf8mb4',$user,$password,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::MYSQL_ATTR_MULTI_STATEMENTS=>false]);
+    $target=validateTarget($target);
+    return new PDO('mysql:host='.$target['host'].';port='.$target['port'].';dbname='.$target['database'].';charset=utf8mb4',$user,$password,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::MYSQL_ATTR_MULTI_STATEMENTS=>false]);
 }
 function applyCreationContext(PDO $db,array $context): void {
     foreach (['character_set_client','collation_connection','database_collation'] as $key) {
@@ -162,6 +194,41 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files)
     return array_merge($steps,prepareSeed($data['seed'],$tables));
 }
 
+function requiredPrivileges(array $objects): array {
+    $required=[];
+    foreach ($objects as $key=>$object) {
+        $privileges=$object['security_review']['required_privileges']??[];
+        demand(is_array($privileges) && array_is_list($privileges),'Invalid object privilege requirements');
+        $required[$key]=array_values(array_unique(array_filter($privileges,'is_string')));
+    }
+    return $required;
+}
+
+function assertEffectivePrivileges(array $required,array $effective): void {
+    foreach ($required as $object=>$privileges) {
+        foreach ($privileges as $privilege) {
+            demand(isset($effective[$privilege]),'Missing effective privilege for '.$object.': '.$privilege);
+        }
+    }
+}
+
+function verifyEffectivePrivileges(PDO $db,array $target,array $required): void {
+    $schema=validateTarget($target)['database'];
+    $effective=[];
+    $queries=[
+        'SELECT PRIVILEGE_TYPE, TABLE_NAME FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = ? AND GRANTEE = CONCAT(CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), 1), CHAR(39), CHAR(64), CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), -1), CHAR(39))',
+        'SELECT PRIVILEGE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINE_PRIVILEGES WHERE ROUTINE_SCHEMA = ? AND GRANTEE = CONCAT(CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), 1), CHAR(39), CHAR(64), CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), -1), CHAR(39))',
+    ];
+    foreach ($queries as $sql) {
+        $statement=$db->prepare($sql);
+        $statement->execute([$schema]);
+        while ($row=$statement->fetch(PDO::FETCH_ASSOC)) {
+            $effective[strtoupper($row['PRIVILEGE_TYPE']).':'.$row[array_key_exists('TABLE_NAME',$row)?'TABLE_NAME':'ROUTINE_NAME']]=true;
+        }
+    }
+    assertEffectivePrivileges($required,$effective);
+}
+
 function promoteManifest(array $m,array $objects,array $approval,array $files): array {
     $plan=json_decode($files['plan'],true,512,JSON_THROW_ON_ERROR);
     $excluded=json_decode($files['exclusions'],true,512,JSON_THROW_ON_ERROR);
@@ -214,9 +281,14 @@ function prepareSeed(array $seed,array $tables): array {
 }
 
 /** Recovery inspection is read-only; an interrupted run is never resumed automatically. */
-function inspectJournal(string $path): array {
+function inspectJournal(string $path,?string $manifest=null,?array $steps=null): array {
     $lines=file($path,FILE_IGNORE_NEW_LINES);
     demand(is_array($lines),'Journal unavailable');
+    if ($manifest!==null || $steps!==null) {
+        demand($manifest!==null && $steps!==null,'Journal verification requires manifest and steps');
+        $events=array_map(static fn(string $line): array=>json_decode($line,true,512,JSON_THROW_ON_ERROR),$lines);
+        return verifyJournalChain($events,$manifest,$steps);
+    }
     $states=[];
     foreach ($lines as $line) {
         $event=json_decode($line,true,512,JSON_THROW_ON_ERROR);

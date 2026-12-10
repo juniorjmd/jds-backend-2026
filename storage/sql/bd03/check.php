@@ -7,7 +7,8 @@ try {
     $raw = file_get_contents($dir.'/manifest.json');
     if ($raw === false || hash('sha256',$raw) !== $argv[2]) { throw new RuntimeException('Manifest hash mismatch'); }
     $m = json_decode($raw,true,512,JSON_THROW_ON_ERROR);
-    if ($m['target'] !== ['database'=>'jds_carwash_ux','tenant'=>'empresa-ux','port'=>3307]) { throw new RuntimeException('Wrong target'); }
+    if (!is_array($m['target']) || !isset($m['target']['host'],$m['target']['database'],$m['target']['tenant'],$m['target']['port']) || !in_array($m['target']['host'],['localhost','127.0.0.1'],true)) { throw new RuntimeException('Unauthorized target'); }
+    if (!is_string($m['target']['database']) || preg_match('/^[A-Za-z0-9_]+$/D',$m['target']['database'])!==1 || !is_string($m['target']['tenant']) || preg_match('/^[A-Za-z0-9_-]+$/D',$m['target']['tenant'])!==1 || !is_int($m['target']['port']) || $m['target']['port']<1 || $m['target']['port']>65535) { throw new RuntimeException('Invalid target'); }
     foreach (['tables.json'=>'table_sha256','object-templates.json'=>'object_sha256'] as $file=>$field) {
         $data = json_decode(file_get_contents($dir.'/'.$file),true,512,JSON_THROW_ON_ERROR);
         $hashes = array_map(fn($v)=>hash('sha256',is_array($v)?$v['template']:$v),$data);

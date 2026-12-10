@@ -165,10 +165,22 @@ try {
             }
         }
     } while ($progress);
+    $target = $inventory['target'] ?? $ref['target'] ?? null;
+    requireCondition(is_array($target) && isset($target['host'],$target['database'],$target['tenant'],$target['port']), 'Authorized target is required');
+    requireCondition(is_string($target['host']) && in_array($target['host'], ['localhost','127.0.0.1'], true), 'Unauthorized target host');
+    requireCondition(is_string($target['database']) && preg_match('/^[A-Za-z0-9_]+$/D', $target['database']) === 1, 'Invalid target database');
+    requireCondition(is_string($target['tenant']) && preg_match('/^[A-Za-z0-9_-]+$/D', $target['tenant']) === 1, 'Invalid target tenant');
+    requireCondition(is_int($target['port']) && $target['port'] >= 1 && $target['port'] <= 65535, 'Invalid target port');
     $manifest = [
         'status' => 'BLOCKED_NOT_INSTALLABLE',
         'base' => 'ca6d622b1a7363e5497810ccbda120b099e13307',
-        'target' => ['database'=>'jds_carwash_ux','tenant'=>'empresa-ux','port'=>3307],
+        'target' => ['host'=>$target['host'],'database'=>$target['database'],'tenant'=>$target['tenant'],'port'=>$target['port']],
+        'expected_counts' => [
+            'tables' => count($ordered),
+            'views' => count(array_filter($objects, fn($o) => $o['type'] === 'VIEW')),
+            'routines' => count(array_filter($objects, fn($o) => in_array($o['type'], ['PROCEDURE','FUNCTION'], true))),
+            'triggers' => count(array_filter($objects, fn($o) => $o['type'] === 'TRIGGER')),
+        ],
         'table_order' => array_keys($ordered),
         'table_sha256' => array_map(fn($s)=>hash('sha256',$s), $ordered),
         'routine_sha256' => array_map(fn($s)=>hash('sha256',$s), $routines),
