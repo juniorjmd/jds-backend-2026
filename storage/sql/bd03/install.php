@@ -149,11 +149,18 @@ function inspectTarget(PDO $db,array $target): array {
 }
 function preflight(PDO $db,array $target): void { demand(array_sum(inspectTarget($db,$target))===0,'RECOVERY_REQUIRED: target not empty'); }
 function postflight(PDO $db,array $target,array $expected,array $objects,array $installer,array $owner,array $runtime): void {
-    demand($expected!==[] && inspectTarget($db,$target)===$expected,'Postflight count mismatch; isolate target');
+    validatePostflightInputs($expected,array_keys($objects),$target,$installer,$owner,$runtime);
+    demand(inspectTarget($db,$target)===$expected,'Postflight count mismatch; isolate target');
     demand((int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE<>'InnoDB'")->fetchColumn()===0,'Non-InnoDB table');
     validateIdentitySeparation($installer,$owner,$runtime);
     verifyObjectInventory($db,$target,array_keys($objects),$owner);
     verifyTechnicalTables($db,$target,['estado_registro','perfiles','perfil_usuario','perfil_recurso']);
+}
+function validatePostflightInputs(array $expected,array $objects,array $target,array $installer,array $owner,array $runtime): void {
+    demand($expected!==[],'Postflight counts are required');
+    demand($objects!==[],'Postflight object inventory is required');
+    validateIdentitySeparation($installer,$owner,$runtime);
+    demand(validateTarget($target)['database']!=='','Postflight target is required');
 }
 function verifyObjectInventory(PDO $db,array $target,array $expected,array $definer): void {
     $schema=validateTarget($target)['database'];
