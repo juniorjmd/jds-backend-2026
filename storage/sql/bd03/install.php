@@ -36,22 +36,97 @@ function validateIdentitySeparation(array $installer,array $definer,array $runti
     demand(count($identities)===count(array_unique($identities)),'Installer, definer and runtime identities must differ');
 }
 function canonicalTargetLockKey(array $target): string {
-    $target=validateTarget($target);
-    $host=gethostbyname($target['host']);
-    demand($host!=='',$target['host'].' cannot be resolved');
-    return strtolower($host).':'.$target['port'].':'.strtolower($target['database']);
+    $target = validateTarget($target);
+    // Both approved spellings are explicitly connected over IPv4 TCP.
+    return '127.0.0.1:'.$target['port'].':'.strtolower($target['database']);
 }
+
+function assertWindowsManagedPath(string $path, bool $container): void {
+    demand(preg_match('/\AC:\\\\ProgramData\\\\JDS\\\\BD03\\\\(?:locks|nonces|journals)(?:\\\\[a-f0-9.-]+)?\z/D', $path) === 1, 'Invalid managed Windows path');
+    $script = <<<'POWERSHELL'
+$ErrorActionPreference = 'Stop'
+$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$admins = 'S-1-5-32-544'
+$system = 'S-1-5-18'
+$windowsPath = '__CHECK_PATH__'
+$item = Get-Item -LiteralPath $windowsPath -Force
+if ($item.PSIsContainer -ne __CHECK_CONTAINER__) { exit 1 }
+while ($null -ne $item) {
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 }
+    $acl = Get-Acl -LiteralPath $item.FullName
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $anchor = $item.FullName -ieq 'C:\' -or $item.FullName -ieq 'C:\ProgramData'
+    if ($anchor) {
+        if ($owner -notin @($admins,$system,'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')) { exit 1 }
+    } elseif ($owner -notin @($admins,$system) -and ($item.PSIsContainer -or $owner -ne $current)) { exit 1 }
+    $raw = New-Object System.Security.AccessControl.RawSecurityDescriptor -ArgumentList $acl.Sddl
+    if ($null -eq $raw.DiscretionaryAcl) { exit 1 }
+    $rights = if ($anchor) { 0x500D0040 } else { 0x500D0156 }
+    $writers = @($admins,$system,$current)
+    foreach ($rule in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])) {
+        if ($anchor -and ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        if ($rule.AccessControlType -eq 'Allow' -and ([long]$rule.FileSystemRights -band $rights) -and $rule.IdentityReference.Value -notin $writers) { exit 1 }
+    }
+    $item = if ($item.PSIsContainer) { $item.Parent } else { $item.Directory }
+}
+exit 0
+POWERSHELL;
+    $script = str_replace(['__CHECK_PATH__', '__CHECK_CONTAINER__'], [$path, $container ? '$true' : '$false'], $script);
+    $encoded = base64_encode(iconv('UTF-8', 'UTF-16LE', $script));
+    $powershell = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+    $process = proc_open([$powershell, '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded], [0 => ['pipe','r'], 1 => ['pipe','w'], 2 => ['pipe','w']], $pipes, null, null, ['bypass_shell' => true]);
+    demand(is_resource($process), 'Unable to inspect Windows ACL');
+    foreach ($pipes as $pipe) fclose($pipe);
+    demand(proc_close($process) === 0, 'Managed Windows namespace ACL or link verification failed');
+}
+
+function managedNamespace(string $name): string {
+    demand(in_array($name, ['locks', 'nonces', 'journals'], true), 'Unknown managed namespace');
+    if (PHP_OS_FAMILY === 'Windows') {
+        $path = 'C:\\ProgramData\\JDS\\BD03\\'.$name;
+        assertWindowsManagedPath($path, true);
+        return $path;
+    }
+    demand(function_exists('posix_geteuid'), 'Unable to verify POSIX namespace identity');
+    $path = '/var/lock/JDS/BD03/'.$name;
+    for ($parent = $path; ; $parent = dirname($parent)) {
+        clearstatcache(true, $parent);
+        $stat = @lstat($parent);
+        demand(is_array($stat) && ($stat['mode'] & 0170000) === 0040000, 'Managed POSIX namespace is missing or linked');
+        demand(($stat['mode'] & 0022) === 0 && ($stat['uid'] === 0 || ($parent === $path && $stat['uid'] === posix_geteuid())), 'Unsafe POSIX namespace ownership or permissions');
+        if ($parent === '/') break;
+    }
+    return $path;
+}
+
 function acquireTargetLock(array $target) {
-    // The namespace is fixed and must be provisioned with restrictive ACLs by the DBA.
-    $base=PHP_OS_FAMILY==='Windows'?'C:\\ProgramData':'/var/lock';
-    $root=rtrim($base,"\\/").DIRECTORY_SEPARATOR.'JDS'.DIRECTORY_SEPARATOR.'BD03'.DIRECTORY_SEPARATOR.'locks';
-    if (!is_dir($root)) demand(mkdir($root,0700,true),'Target lock directory unavailable');
-    $path=$root.DIRECTORY_SEPARATOR.'bd03-'.hash('sha256',canonicalTargetLockKey($target)).'.lock';
-    $handle=fopen($path,'c+b');
-    demand(is_resource($handle) && flock($handle,LOCK_EX|LOCK_NB),'Target is already locked');
-    fwrite($handle,json_encode($target,JSON_THROW_ON_ERROR).PHP_EOL);
-    fflush($handle);
-    return $handle;
+    $root = managedNamespace('locks');
+    $path = $root.DIRECTORY_SEPARATOR.hash('sha256', canonicalTargetLockKey($target)).'.lock';
+    clearstatcache(true, $path);
+    $stat = @lstat($path);
+    if ($stat !== false) {
+        demand(($stat['mode'] & 0170000) === 0100000 && $stat['nlink'] === 1, 'Unsafe target lock file');
+        if (PHP_OS_FAMILY === 'Windows') assertWindowsManagedPath($path, false);
+        else demand($stat['uid'] === posix_geteuid() && ($stat['mode'] & 0077) === 0, 'Unsafe target lock file permissions');
+    }
+    $mask = umask(0077);
+    try {
+        $handle = @fopen($path, $stat === false ? 'x+b' : 'r+b');
+    } finally {
+        umask($mask);
+    }
+    demand(is_resource($handle), 'Target lock unavailable or being created concurrently');
+    try {
+        $opened = fstat($handle);
+        demand(is_array($opened) && ($opened['mode'] & 0170000) === 0100000 && $opened['nlink'] === 1, 'Unsafe opened target lock');
+        demand($stat === false || ($stat['dev'] === $opened['dev'] && $stat['ino'] === $opened['ino']), 'Target lock identity changed');
+        if (PHP_OS_FAMILY === 'Windows') assertWindowsManagedPath($path, false);
+        demand(flock($handle, LOCK_EX | LOCK_NB), 'Target is already locked');
+        return $handle;
+    } catch (Throwable $error) {
+        fclose($handle);
+        throw $error;
+    }
 }
 function releaseTargetLock($handle): void {
     if (is_resource($handle)) { flock($handle,LOCK_UN); fclose($handle); }
@@ -81,7 +156,11 @@ function main(array $argv): void {
     $payload=file_get_contents($bundle.'/approval.json');
     $signature=file_get_contents($bundle.'/approval.sig');
     demand(is_string($key) && is_string($payload) && is_string($signature),'Missing approval material');
-    $approval=verifyApproval($payload,$signature,$key,$argv[2],$target);
+    demand(is_string($evidenceKey), 'Unable to read independent evidence trust anchor');
+    $manifestHash = $argv[2];
+    $candidateHash = hash_file('sha256', __FILE__);
+    demand(is_string($candidateHash), 'Unable to identify running installer');
+    $approval = verifyApproval($payload, $signature, $key, $evidenceKey, $manifestHash, $candidateHash, $target);
     $files=[];
     foreach (['seed','context','plan','grants','owner','installer','runtime','exclusions'] as $name) {
         $files[$name]=file_get_contents($bundle.'/'.$name.'.json');
@@ -92,58 +171,126 @@ function main(array $argv): void {
     verifyInstallationBundle($approval,$files);
     $m=promoteManifest($m,$objects,$approval,$files);
     $prepared=prepareInstallation($m,$tables,$objects,$files,$target);
-    $identities=[json_decode($files['installer'],true,512,JSON_THROW_ON_ERROR),json_decode($files['owner'],true,512,JSON_THROW_ON_ERROR),json_decode($files['runtime'],true,512,JSON_THROW_ON_ERROR)];
-    $evidence=verifyIndependentEvidence($files['evidence'],$files['evidence_signature'],$evidenceKey,$argv[2],$target,$identities,'BD03_QA_PREINSTALL');
-    verifyDbaCreationEvidence($evidence,$prepared,json_decode($files['owner'],true,512,JSON_THROW_ON_ERROR));
-    if (count($argv)===4) {
-        fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','target'=>$target,'steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
+    [$installer, $owner, $runtime] = $identities = array_map(
+        static fn(string $name): array => json_decode($files[$name], true, 512, JSON_THROW_ON_ERROR),
+        ['installer', 'owner', 'runtime']
+    );
+    $excluded = json_decode($files['exclusions'], true, 512, JSON_THROW_ON_ERROR);
+    $plan = json_decode($files['plan'], true, 512, JSON_THROW_ON_ERROR);
+    $matrix = json_decode($files['grants'], true, 512, JSON_THROW_ON_ERROR);
+    $seed = json_decode($files['seed'], true, 512, JSON_THROW_ON_ERROR);
+    $required = requiredPrivileges($objects, $excluded, $plan['execution_identities'] ?? []);
+    $partitions = partitionCreationSteps($prepared, $installer, $owner);
+    $preinstall = verifyIndependentEvidence($files['evidence'], $files['evidence_signature'], $evidenceKey, $manifestHash, $candidateHash, $target, $identities, 'BD03_QA_PREINSTALL');
+    verifyEffectivePrivileges($preinstall, $target, $required, $matrix, $installer, $owner, $runtime);
+    verifyDbaCreationEvidence($preinstall, $prepared, $owner);
+    $dbaActor = $approval['dba_actor'] ?? [];
+    if ($partitions['dba'] !== []) {
+        validateIdentity($dbaActor, 'dba');
+        foreach ($identities as $identity) {
+            demand(strcasecmp($dbaActor['user'], $identity['user']) !== 0, 'DBA actor must be independent of application identities');
+        }
+        demand(($preinstall['dba_creation']['actor'] ?? null) === $dbaActor, 'Preinstall approval does not cover the DBA actor');
+    }
+    if (count($argv) === 4) {
+        emitStatus(['status' => 'VERIFIED_OFFLINE', 'target' => $target, 'steps' => count($prepared)]);
         return;
     }
-    demand(getenv('BD03_EXECUTION_RELEASE')==='1','Execution release is not enabled');
-    demand(($approval['execution_authorized']??false)===true,'Independent execution approval required');
-    consumeEvidenceNonce($evidence['nonce'],$target);
-    $owner=json_decode($files['owner'],true,512,JSON_THROW_ON_ERROR);
-    $installer=json_decode($files['installer'],true,512,JSON_THROW_ON_ERROR);
-    $runtime=json_decode($files['runtime'],true,512,JSON_THROW_ON_ERROR);
-    validateIdentitySeparation($installer,$owner,$runtime);
-    $password=getenv('BD03_INSTALLER_PASSWORD');
-    demand(is_string($password) && $password!=='','Installer password must be supplied by environment');
-    $lock=acquireTargetLock($target);
-    $db=null;
+    demand(getenv('BD03_EXECUTION_RELEASE') === '1', 'Execution release is not enabled');
+    demand(($approval['execution_authorized'] ?? false) === true, 'Independent execution approval required');
+    $password = getenv('BD03_INSTALLER_PASSWORD');
+    demand(is_string($password) && $password !== '', 'Installer password must be supplied by environment');
+    $evidenceRoot = getenv('BD03_PHASE_EVIDENCE_DIR');
+    demand(is_string($evidenceRoot) && is_dir($evidenceRoot), 'Independent phase evidence directory required');
+    $journalDirectory = managedNamespace('journals');
+    managedNamespace('nonces');
+    $lock = acquireTargetLock($target);
     try {
-        $db=connectInstaller($target,$installer['user']??'',$password);
-        preflight($db,$target);
-        $excluded=json_decode($files['exclusions'],true,512,JSON_THROW_ON_ERROR);
-        $required=requiredPrivileges($objects,$excluded);
-        $matrix=json_decode($files['grants'],true,512,JSON_THROW_ON_ERROR);
-        verifyInstallerIdentity($db,$installer);
-        verifyEffectivePrivileges($evidence,$target,$required,$matrix,$installer,$owner,$runtime);
-        $journalPath=getenv('BD03_JOURNAL_PATH');
-        demand(is_string($journalPath) && $journalPath!=='','Journal path must be supplied by environment');
-        $handle=fopen($journalPath,'c+b');
-        demand(is_resource($handle),'Unable to open journal');
+        $db = connectInstaller($target, $installer['user'], $password);
+        verifyInstallerIdentity($db, $installer);
+        preflight($db, $target);
+        demand($preinstall['expires_at'] > time() && $approval['expires_at'] > time(), 'Execution approval or preinstall evidence expired');
+        consumeEvidenceNonce($preinstall['nonce'], $target);
+        $runId = bin2hex(random_bytes(32));
+        $journalPath = $journalDirectory.DIRECTORY_SEPARATOR.$runId.'.jsonl';
+        $mask = umask(0077);
         try {
-            demand(fstat($handle)['size']===0,'Existing journal requires recovery review');
-            $partitions=partitionCreationSteps($prepared,$installer,$owner);
-            installSteps($db,$partitions['installer'],$handle,$argv[2]);
+            $handle = @fopen($journalPath, 'x+b');
+        } finally {
+            umask($mask);
+        }
+        demand(is_resource($handle), 'Unable to reserve a new execution journal');
+        try {
+            $deadline = min($approval['expires_at'], time() + 600);
+            $journalOrigin = hash('sha256', $manifestHash.'|'.$candidateHash.'|'.$runId.'|'.$preinstall['nonce']);
+            installSteps($db, $partitions['installer'], $handle, $journalOrigin);
+            if ($partitions['dba'] !== []) {
+                $checkpoint = phaseCheckpoint($runId, $journalPath, 'INSTALLER_COMPLETE');
+                emitStatus(['status' => 'AWAITING_DBA', 'execution' => $checkpoint, 'actor' => $dbaActor, 'steps' => $partitions['dba']]);
+                [$receipt, $signature] = awaitPhaseEvidence($evidenceRoot, $runId.'.dba', $deadline);
+                $dba = verifyIndependentEvidence($receipt, $signature, $evidenceKey, $manifestHash, $candidateHash, $target, $identities, 'BD03_QA_DBA_COMPLETED', $checkpoint);
+                verifyDbaCompletion($dba, $dbaActor, $partitions['dba'], $owner);
+                verifyCurrentCheckpoint($journalPath, $checkpoint);
+                consumeEvidenceNonce($dba['nonce'], $target);
+                journal($handle, ['event' => 'DBA_COMPLETED', 'prev' => $checkpoint['journal_sha256'], 'receipt_sha256' => hash('sha256', $receipt)]);
+            }
+            $checkpoint = phaseCheckpoint($runId, $journalPath, 'CREATION_COMPLETE');
+            emitStatus(['status' => 'AWAITING_POSTFLIGHT', 'execution' => $checkpoint]);
+            [$receipt, $signature] = awaitPhaseEvidence($evidenceRoot, $runId.'.postflight', $deadline);
+            $verified = verifyIndependentEvidence($receipt, $signature, $evidenceKey, $manifestHash, $candidateHash, $target, $identities, 'BD03_QA_POSTFLIGHT', $checkpoint);
+            verifyCurrentCheckpoint($journalPath, $checkpoint);
+            consumeEvidenceNonce($verified['nonce'], $target);
+            postflight($db, $target, $m['expected_counts'] ?? [], $objects, $excluded, $installer, $owner, $runtime, $required, $matrix, $prepared, $seed, $m['missing_templates'] ?? [], $verified);
+            journal($handle, ['event' => 'POSTFLIGHT_VERIFIED', 'prev' => $checkpoint['journal_sha256'], 'receipt_sha256' => hash('sha256', $receipt)]);
+        } catch (Throwable $error) {
+            $message = $error instanceof PDOException ? 'Database verification failed; isolate target' : $error->getMessage();
+            throw new RuntimeException('RECOVERY_REQUIRED: '.$message, 0, $error);
         } finally {
             fclose($handle);
         }
-        $seed=json_decode($files['seed'],true,512,JSON_THROW_ON_ERROR);
-        $postflightPath=getenv('BD03_POSTFLIGHT_EVIDENCE_PATH');
-        demand(is_string($postflightPath) && $postflightPath!=='','Fresh postflight evidence path must be supplied');
-        $postflightPayload=file_get_contents($postflightPath);
-        $postflightSignature=file_get_contents($postflightPath.'.sig');
-        demand(is_string($postflightPayload) && is_string($postflightSignature),'Fresh postflight evidence is missing');
-        $postflightEvidence=verifyIndependentEvidence($postflightPayload,$postflightSignature,$evidenceKey,$argv[2],$target,$identities,'BD03_QA_POSTFLIGHT');
-        postflight($db,$target,$m['expected_counts']??[],$objects,$excluded,$installer,$owner,$runtime,$required,$matrix,$prepared,$seed,$m['missing_templates']??[],$postflightEvidence);
     } finally {
         releaseTargetLock($lock);
     }
-    fwrite(STDOUT,json_encode(['status'=>'INSTALLED','target'=>$target,'steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
+    emitStatus(['status' => 'INSTALLED', 'target' => $target, 'steps' => count($prepared)]);
 }
 
-// Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
+function emitStatus(array $status): void {
+    fwrite(STDOUT, json_encode($status, JSON_THROW_ON_ERROR).PHP_EOL);
+    fflush(STDOUT);
+}
+
+function phaseCheckpoint(string $runId, string $journalPath, string $stage): array {
+    $hash = hash_file('sha256', $journalPath);
+    demand(is_string($hash), 'Execution journal cannot be hashed');
+    return ['id' => $runId, 'journal_sha256' => $hash, 'stage' => $stage, 'checkpoint_at' => time()];
+}
+
+function verifyCurrentCheckpoint(string $journalPath, array $checkpoint): void {
+    demand(hash_file('sha256', $journalPath) === $checkpoint['journal_sha256'], 'Execution journal changed after checkpoint');
+}
+
+function awaitPhaseEvidence(string $directory, string $name, int $deadline): array {
+    $path = $directory.DIRECTORY_SEPARATOR.$name;
+    while (time() < $deadline) {
+        clearstatcache();
+        // The independent verifier publishes the raw signature first and the JSON atomically last.
+        if (is_file($path.'.sig') && is_file($path.'.json')) {
+            $payload = file_get_contents($path.'.json');
+            $signature = file_get_contents($path.'.sig');
+            demand(is_string($payload) && is_string($signature), 'Unable to read independent phase evidence');
+            return [$payload, $signature];
+        }
+        usleep(250000);
+    }
+    throw new RuntimeException('Timed out waiting for independent phase evidence');
+}
+
+function verifyDbaCompletion(array $evidence, array $actor, array $steps, array $owner): void {
+    verifyDbaCreationEvidence($evidence, $steps, $owner);
+    $completion = $evidence['dba_creation'];
+    demand(($completion['completed'] ?? null) === true && ($completion['actor'] ?? null) === $actor, 'DBA execution actor or completion is not attested');
+}
+
 function installSteps(PDO $db,array $steps,$log,string $manifest): void {
     demand(preg_match('/^[a-f0-9]{64}$/D',$manifest)===1,'Invalid manifest');
     demand(ftell($log)===0 && fstat($log)['size']===0,'Existing journal requires recovery review');
@@ -215,102 +362,75 @@ function validatePostflightInputs(array $expected,array $objects,array $target,a
     validateIdentitySeparation($installer,$owner,$runtime);
     demand(validateTarget($target)['database']!=='','Postflight target is required');
 }
-function showCreateDefinition(PDO $db,string $type,string $name): string {
-    $quoted='`'.str_replace('`','``',$name).'`';
-    $row=$db->query('SHOW CREATE '.$type.' '.$quoted)->fetch(PDO::FETCH_ASSOC);
-    demand(is_array($row),'SHOW CREATE unavailable for '.$type.':'.$name);
-    foreach ($row as $key=>$value) {
-        if (stripos((string)$key,'create')!==false || stripos((string)$key,'original statement')!==false) return (string)$value;
-    }
-    throw new RuntimeException('SHOW CREATE definition missing for '.$type.':'.$name);
+function verifyCreateDefinition(PDO $db, string $type, string $name, array $definition): void {
+    $context = $definition['context'];
+    applyCreationContext($db, $context);
+    $row = $db->query('SHOW CREATE '.$type.' `'.str_replace('`', '``', $name).'`')->fetch(PDO::FETCH_ASSOC);
+    demand(is_array($row), 'SHOW CREATE unavailable for '.$type.':'.$name);
+    verifyCreationRecord($type, $definition, array_change_key_case($row, CASE_LOWER));
 }
-function verifyTableInventory(PDO $db,array $target,array $definitions): void {
-    $schema=validateTarget($target)['database'];
-    foreach ($definitions as $key=>$definition) {
-        if (!str_starts_with($key,'TABLE:')) continue;
-        $name=substr($key,6);
-        $statement=$db->prepare("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'");
-        $statement->execute([$schema,$name]);
-        demand($statement->fetchColumn()==='InnoDB','Table is not InnoDB: '.$name);
-        demand(normalizeSql(showCreateDefinition($db,'TABLE',$name))===normalizeSql($definition),'Postflight table definition mismatch for '.$name);
+
+function verifyCreationRecord(string $type, array $definition, array $row): void {
+    $context = $definition['context'];
+    $field = $type === 'TRIGGER' ? 'sql original statement' : 'create '.strtolower($type);
+    // An unreviewed difference is not equivalent; keep literals and comments byte-exact.
+    demand(($row[$field] ?? null) === $definition['sql'], 'Postflight creation definition mismatch for '.$definition['id']);
+    if (in_array($type, ['PROCEDURE', 'FUNCTION', 'TRIGGER'], true)) {
+        demand(($row['sql_mode'] ?? null) === $context['sql_mode'], 'Persisted SQL mode mismatch');
+        demand(($row['database collation'] ?? null) === $context['database_collation'], 'Persisted database collation mismatch');
+    }
+    if ($type !== 'TABLE') {
+        foreach (['character_set_client', 'collation_connection'] as $key) {
+            demand(($row[$key] ?? null) === $context[$key], 'Persisted creation context mismatch');
+        }
     }
 }
-function verifyObjectInventory(PDO $db,array $target,array $expected,array $definer,array $definitions=[]): void {
-    $schema=validateTarget($target)['database'];
-    $actual=[];
+
+function verifyTableInventory(PDO $db, array $target, array $definitions): void {
+    $schema = validateTarget($target)['database'];
+    foreach ($definitions as $key => $definition) {
+        if (!str_starts_with($key, 'TABLE:')) continue;
+        $name = substr($key, 6);
+        $statement = $db->prepare("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'");
+        $statement->execute([$schema, $name]);
+        demand($statement->fetchColumn() === 'InnoDB', 'Table is not InnoDB: '.$name);
+        verifyCreateDefinition($db, 'TABLE', $name, $definition);
+    }
+}
+
+function verifyObjectInventory(PDO $db, array $target, array $expected, array $definer, array $definitions): void {
+    $schema = validateTarget($target)['database'];
+    $actual = [];
     foreach ([
-        'VIEW'=>"SELECT TABLE_NAME AS object_name, DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?",
-        'PROCEDURE'=>"SELECT ROUTINE_NAME AS object_name, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='PROCEDURE'",
-        'FUNCTION'=>"SELECT ROUTINE_NAME AS object_name, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='FUNCTION'",
-        'TRIGGER'=>"SELECT TRIGGER_NAME AS object_name, DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?",
-    ] as $type=>$sql) {
-        $statement=$db->prepare($sql);
+        'VIEW' => "SELECT TABLE_NAME AS object_name, DEFINER, SECURITY_TYPE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?",
+        'PROCEDURE' => "SELECT ROUTINE_NAME AS object_name, DEFINER, SECURITY_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='PROCEDURE'",
+        'FUNCTION' => "SELECT ROUTINE_NAME AS object_name, DEFINER, SECURITY_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='FUNCTION'",
+        'TRIGGER' => "SELECT TRIGGER_NAME AS object_name, DEFINER, 'DEFINER' AS SECURITY_TYPE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?",
+    ] as $type => $sql) {
+        $statement = $db->prepare($sql);
         $statement->execute([$schema]);
-        while ($row=$statement->fetch(PDO::FETCH_ASSOC)) {
-            demand($row['DEFINER']===$definer['user'].'@'.$definer['host'],'Unexpected object definer');
-            $key=$type.':'.$row['object_name'];
-            $actual[]=$key;
-            if (isset($definitions[$key])) demand(normalizeSql(showCreateDefinition($db,$type,(string)$row['object_name']))===normalizeSql($definitions[$key]),'Postflight definition mismatch for '.$key);
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            demand($row['DEFINER'] === $definer['user'].'@'.$definer['host'], 'Unexpected object definer');
+            $key = $type.':'.$row['object_name'];
+            demand(isset($definitions[$key]) && $row['SECURITY_TYPE'] === $definitions[$key]['security_mode'], 'Unexpected object security mode');
+            $actual[] = $key;
+            verifyCreateDefinition($db, $type, (string) $row['object_name'], $definitions[$key]);
         }
     }
-    sort($actual); $expected=array_keys(array_flip($expected)); sort($expected);
-    demand($actual===$expected,'Postflight object inventory mismatch');
+    sort($actual);
+    sort($expected);
+    demand($actual === $expected, 'Postflight object inventory mismatch');
 }
-function preparedDefinitions(array $prepared,array $excluded): array {
-    $definitions=[];
+
+function preparedDefinitions(array $prepared, array $excluded): array {
+    $definitions = [];
     foreach ($prepared as $step) {
-        $id=(string)($step['id']??'');
-        if ($id!=='' && !str_starts_with($id,'SEED:') && !in_array($id,$excluded,true)) {
-            $definitions[$id]=$step['sql'];
-        }
+        $id = $step['id'];
+        if (!str_starts_with($id, 'SEED:') && !in_array($id, $excluded, true)) $definitions[$id] = $step;
     }
     return $definitions;
 }
-function normalizeSql(string $sql): string {
-    $result=''; $quoted=null; $comment=null; $pendingSpace=false; $length=strlen($sql);
-    for ($i=0;$i<$length;$i++) {
-        $char=$sql[$i];
-        if ($comment==='line') {
-            $result.=$char;
-            if ($char==="\n") $comment=null;
-            continue;
-        }
-        if ($comment==='block') {
-            $result.=$char;
-            if ($char==='*' && $i+1<$length && $sql[$i+1]==='/') {
-                $result.=$sql[++$i]; $comment=null;
-            }
-            continue;
-        }
-        if ($quoted!==null) {
-            $result.=$char;
-            if ($char==='\\' && $i+1<$length) $result.=$sql[++$i];
-            elseif ($char===$quoted && $i+1<$length && $sql[$i+1]===$quoted) $result.=$sql[++$i];
-            elseif ($char===$quoted) $quoted=null;
-            continue;
-        }
-        if ($char==='-' && $i+2<$length && $sql[$i+1]==='-' && ctype_space($sql[$i+2])) {
-            if ($pendingSpace && $result!=='') $result.=' ';
-            $pendingSpace=false; $result.='--'; $comment='line'; $i++; continue;
-        }
-        if ($char==='#') {
-            if ($pendingSpace && $result!=='') $result.=' ';
-            $pendingSpace=false; $result.='#'; $comment='line'; continue;
-        }
-        if ($char==='/' && $i+1<$length && $sql[$i+1]==='*') {
-            if ($pendingSpace && $result!=='') $result.=' ';
-            $pendingSpace=false; $result.='/*'; $comment='block'; $i++; continue;
-        }
-        if ($char==="'" || $char==='"' || $char==='`') {
-            if ($pendingSpace && $result!=='') $result.=' ';
-            $pendingSpace=false; $quoted=$char; $result.=$char; continue;
-        }
-        if (ctype_space($char)) { $pendingSpace=true; continue; }
-        if ($pendingSpace && $result!=='') $result.=' ';
-        $pendingSpace=false; $result.=$char;
-    }
-    return trim($result);
-}
+
 function verifyTechnicalTables(PDO $db,array $target,array $tables): void {
     $schema=validateTarget($target)['database'];
     foreach ($tables as $table) {
@@ -324,46 +444,74 @@ function verifyTechnicalTables(PDO $db,array $target,array $tables): void {
         demand((int)$statement->fetchColumn()>0,'Missing technical rows in '.$table);
     }
 }
-function verifySeedState(PDO $db,array $target,array $seed): void {
-    demand(($seed['status']??null)==='approved','Postflight seed is not approved');
-    $admin=$seed['technical_admin']??null;
-    demand(is_array($admin) && ($admin['operational_privileges']??null)===[],'Postflight technical administrator has operational privileges');
-    foreach ([$admin['user_reference']??null,$admin['profile_reference']??null] as $reference) {
-        demand(is_array($reference),'Postflight seed reference missing');
-        $schema=validateTarget($target)['database'];
-        demand(is_string($reference['table']??null) && is_string($reference['column']??null) && array_key_exists('value',$reference) && $reference['value']!==null,'Postflight seed reference is incomplete');
-        demand(preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D',$reference['table'])===1 && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D',$reference['column'])===1,'Postflight seed identifier is invalid');
-        $statement=$db->prepare('SELECT COUNT(*) FROM `'.$schema.'`.`'.$reference['table'].'` WHERE `'.$reference['column'].'` = ?');
-        $statement->execute([$reference['value']]);
-        demand((int)$statement->fetchColumn()>0,'Postflight seed reference missing');
+function technicalAdmin(array $seed): array {
+    $admin = $seed['technical_admin'] ?? [];
+    demand(is_array($admin) && ($admin['profile'] ?? null) === 'technical_admin', 'Missing technical administrator');
+    foreach (['user_id', 'profile_id'] as $key) {
+        demand(is_int($admin[$key] ?? null) && $admin[$key] > 0, 'Invalid technical administrator ID');
     }
+    demand(($admin['operational_privileges'] ?? null) === [], 'Technical administrator cannot receive operational privileges');
+    demand(!array_diff(array_keys($admin), ['user_id', 'profile_id', 'profile', 'operational_privileges']), 'Unexpected technical administrator fields');
+    return $admin;
 }
-function verifyRelationships(PDO $db,array $target,array $seed): void {
-    $admin=$seed['technical_admin']??[];
-    foreach (($admin['relation_references']??[]) as $relation) {
-        demand(is_array($relation) && is_string($relation['table']??null) && is_array($relation['columns']??null) && $relation['columns']!==[],'Postflight relation descriptor missing');
-        demand(in_array($relation['table'],['perfil_usuario','perfil_recurso'],true),'Postflight relation table is outside the approved model');
-        $schema=validateTarget($target)['database'];
-        $where=[]; $params=[];
-        foreach ($relation['columns'] as $column=>$value) {
-            demand(preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D',(string)$column)===1 && $value!==null,'Postflight relation column is invalid');
-            $where[]='`'.$column.'` = ?'; $params[]=$value;
-        }
-        $sql='SELECT COUNT(*) FROM `'.$schema.'`.`'.$relation['table'].'` WHERE '.implode(' AND ',$where);
-        $statement=$db->prepare($sql); $statement->execute($params);
-        $exists=(int)$statement->fetchColumn()>0;
-        demand(($relation['expect_absent']??false) ? !$exists : $exists,'Postflight technical relation assertion failed');
-    }
+
+function verifySeedState(PDO $db, array $target, array $seed): void {
+    demand(($seed['status'] ?? null) === 'approved', 'Postflight seed is not approved');
+    $admin = technicalAdmin($seed);
+    $schema = validateTarget($target)['database'];
+    $user = $db->prepare('SELECT COUNT(*) FROM `'.$schema.'`.`usuarios` WHERE `ID` = ?');
+    $user->execute([$admin['user_id']]);
+    demand((int) $user->fetchColumn() === 1, 'Postflight technical user must be unique');
+    $profile = $db->prepare('SELECT `Perf_Nombre` FROM `'.$schema.'`.`perfiles` WHERE `id` = ?');
+    $profile->execute([$admin['profile_id']]);
+    demand($profile->fetchAll(PDO::FETCH_COLUMN) === [$admin['profile']], 'Postflight technical profile mismatch');
+}
+
+function verifyRelationships(PDO $db, array $target, array $seed): void {
+    $admin = technicalAdmin($seed);
+    $schema = validateTarget($target)['database'];
+    $assignments = $db->prepare('SELECT `id_perfil` FROM `'.$schema.'`.`perfil_usuario` WHERE `id_usuario` = ?');
+    $assignments->execute([$admin['user_id']]);
+    $profiles = $assignments->fetchAll(PDO::FETCH_COLUMN);
+    demand(count($profiles) === 1 && (string) $profiles[0] === (string) $admin['profile_id'], 'Postflight technical user must have exactly one approved profile');
+    $resources = $db->prepare('SELECT COUNT(*) FROM `'.$schema.'`.`perfil_recurso` WHERE `id_perfil` = ?');
+    $resources->execute([$admin['profile_id']]);
+    demand((int) $resources->fetchColumn() === 0, 'Postflight technical profile has assigned resources');
 }
 
 /** Candidate integration primitives; CLI remains disabled until trusted approval is provisioned. */
-function verifyApproval(string $payload,string $signature,string $trustedPublicKey,string $manifestHash,array $target): array {
-    demand(openssl_verify($payload,$signature,$trustedPublicKey,OPENSSL_ALGO_SHA256)===1,'Invalid independent approval');
-    $a=json_decode($payload,true,512,JSON_THROW_ON_ERROR);
-    demand($a['manifest_sha256']===$manifestHash && validateTarget($a['target'])===$target,'Approval binding mismatch');
-    demand($a['purpose']==='BD03_QA_INSTALL' && is_int($a['expires_at']) && $a['expires_at']>time(),'Approval expired or wrong purpose');
-    return $a;
+function signerFingerprint(string $key): string {
+    $public = openssl_pkey_get_public($key);
+    demand($public !== false, 'Invalid provisioned public key');
+    $details = openssl_pkey_get_details($public);
+    demand(is_array($details) && isset($details['key']), 'Unable to identify provisioned public key');
+    return hash('sha256', $details['key']);
 }
+
+function verifySignedDocument(string $payload, string $signature, string $key, int $maxLifetime): array {
+    demand(openssl_verify($payload, $signature, $key, OPENSSL_ALGO_SHA256) === 1, 'Invalid independent signature');
+    $document = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+    demand(is_array($document) && ($document['issuer_key_sha256'] ?? null) === signerFingerprint($key), 'Document issuer is not the provisioned signer');
+    $now = time();
+    $issued = $document['issued_at'] ?? null;
+    $expires = $document['expires_at'] ?? null;
+    demand(is_int($issued) && is_int($expires) && $issued <= $now && $expires > $now && $issued >= $now - $maxLifetime && $expires <= $issued + $maxLifetime, 'Signed document is outside its validity window');
+    return $document;
+}
+
+function verifyApproval(string $payload, string $signature, string $key, string $evidenceKey, string $manifestHash, string $candidateHash, array $target): array {
+    demand(signerFingerprint($key) !== signerFingerprint($evidenceKey), 'Approval and evidence signers must be independent');
+    $approval = verifySignedDocument($payload, $signature, $key, 86400);
+    verifyCandidateBinding($approval, $manifestHash, $candidateHash, $target);
+    demand(($approval['purpose'] ?? null) === 'BD03_QA_INSTALL', 'Approval purpose mismatch');
+    return $approval;
+}
+
+function verifyCandidateBinding(array $document, string $manifestHash, string $candidateHash, array $target): void {
+    demand(preg_match('/^[a-f0-9]{64}$/D', $candidateHash) === 1 && $candidateHash !== $manifestHash, 'Missing independent candidate digest');
+    demand(($document['manifest_sha256'] ?? null) === $manifestHash && ($document['candidate_sha256'] ?? null) === $candidateHash && validateTarget($document['target'] ?? []) === $target, 'Signed candidate, manifest or target mismatch');
+}
+
 function renderObject(array $object,array $approved,string $owner,string $host): string {
     demand(preg_match('/^[A-Za-z0-9_]+$/D',$owner)===1 && strtolower($owner)!=='root' && in_array($host,['localhost','127.0.0.1'],true),'Invalid dedicated owner identity');
     $sql=$object['template'];
@@ -382,13 +530,17 @@ function renderObject(array $object,array $approved,string $owner,string $host):
 function connectInstaller(array $target,string $user,string $password): PDO {
     demand($user!=='' && strtolower($user)!=='root' && $password!=='','Dedicated installer required');
     $target=validateTarget($target);
-    return new PDO('mysql:host='.$target['host'].';port='.$target['port'].';dbname='.$target['database'].';charset=utf8mb4',$user,$password,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::MYSQL_ATTR_MULTI_STATEMENTS=>false]);
+    return new PDO('mysql:host=127.0.0.1;port='.$target['port'].';dbname='.$target['database'].';charset=utf8mb4',$user,$password,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false,PDO::MYSQL_ATTR_MULTI_STATEMENTS=>false]);
 }
-function applyCreationContext(PDO $db,array $context): void {
+function validateCreationContext(array $context): void {
     foreach (['character_set_client','collation_connection','database_collation'] as $key) {
         demand(isset($context[$key]) && is_string($context[$key]) && preg_match('/^[A-Za-z0-9_]+$/D',$context[$key])===1,'Unapproved creation context');
     }
     demand(isset($context['sql_mode']) && is_string($context['sql_mode']) && preg_match('/^(?:[A-Z][A-Z0-9_]*(?:,[A-Z][A-Z0-9_]*)*)?$/D',$context['sql_mode'])===1,'Unapproved SQL mode');
+}
+
+function applyCreationContext(PDO $db, array $context): void {
+    validateCreationContext($context);
     demand($db->query('SELECT @@collation_database')->fetchColumn()===$context['database_collation'],'Database collation mismatch');
     $db->exec('SET SESSION sql_mode='.$db->quote($context['sql_mode']));
     $db->exec('SET SESSION character_set_client='.$db->quote($context['character_set_client']));
@@ -424,7 +576,11 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files,
     demand(count($m['table_order'])===count($tables) && count(array_unique($m['table_order']))===count($tables) && !array_diff(array_keys($tables),$m['table_order']),'Incomplete table plan');
     $steps=[];
     foreach ($m['table_order'] as $name) {
-        $steps[]=['id'=>'TABLE:'.$name,'sql'=>$tables[$name],'sha256'=>hash('sha256',$tables[$name])];
+        $key = 'TABLE:'.$name;
+        $context = $data['context'][$key] ?? [];
+        validateCreationContext($context);
+        $step = ['id' => $key, 'sql' => $tables[$name], 'context' => $context, 'phase' => 'installer'];
+        $steps[] = $step + ['sha256' => stepHash($step)];
     }
     $seen=[];
     foreach ($order as $key) {
@@ -434,9 +590,14 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files,
         demand(($m['object_states'][$key]['approved']??false)===true,'Object not approved');
         demand(isset($data['context'][$key]),'Missing approved context');
         $sql=renderObject($object,$data['plan']['identifiers']??[],$owner['user'],$owner['host']);
-        $phase=$object['creation_phase']??(preg_match('/\bDEFINER\s*=/i',$sql)===1?'dba':'installer');
-        demand(in_array($phase,['installer','dba'],true),'Invalid object creation phase');
-        $steps[]=['id'=>$key,'sql'=>$sql,'sha256'=>stepHash(['sql'=>$sql,'context'=>$data['context'][$key]]),'context'=>$data['context'][$key],'phase'=>$phase];
+        $context = $data['context'][$key];
+        validateCreationContext($context);
+        $securityMode = $object['security_mode'] ?? null;
+        demand(in_array($securityMode, ['DEFINER', 'INVOKER'], true), 'Explicit SQL SECURITY review required');
+        $step = ['id' => $key, 'sql' => $sql, 'context' => $context, 'phase' => 'dba', 'security_mode' => $securityMode];
+        demand(creationPhase($step, $owner) === 'dba', 'DBA creation phase required');
+        demand(($object['creation_phase'] ?? 'dba') === 'dba', 'Forbidden object creation phase');
+        $steps[] = $step + ['sha256' => stepHash($step)];
         $seen[]=$key;
     }
     demand(($data['seed']['status']??null)==='approved','Seed not approved');
@@ -444,19 +605,36 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files,
     $installer=$data['installer']; $runtime=$data['runtime'];
     validateIdentitySeparation($installer,$owner,$runtime);
     validatePrivilegeMatrix($data['grants'],$owner,$target,$installer,$runtime);
+    requiredPrivileges($objects, $excluded, $data['plan']['execution_identities'] ?? []);
     return array_merge($steps,prepareSeed($data['seed'],$tables));
 }
 
-function requiredPrivileges(array $objects,array $excluded=[]): array {
+function requiredPrivileges(array $objects, array $excluded, array $roles): array {
     $required=[];
     foreach ($objects as $key=>$object) {
         if (in_array($key,$excluded,true)) continue;
-        $privileges=$object['security_review']['required_privileges']??[];
-        demand(is_array($privileges) && array_is_list($privileges),'Invalid object privilege requirements');
-        $role=$object['security_review']['execution_role']??(preg_match('/\bDEFINER\s*=/i',(string)($object['template']??''))===1?'definer':'installer');
-        demand(in_array($role,['installer','definer','runtime'],true),'Invalid privilege execution role');
-        $required[$key]=['role'=>$role,'privileges'=>array_values(array_unique(array_filter($privileges,'is_string')))];
+        $review = $object['security_review'] ?? [];
+        $privileges = $review['required_privileges'] ?? null;
+        demand(is_array($privileges) && array_is_list($privileges), 'Explicit object privilege requirements required');
+        foreach ($privileges as $privilege) {
+            demand(is_string($privilege), 'Invalid object privilege');
+            privilegeDescriptor($privilege);
+        }
+        $mode = $object['security_mode'] ?? null;
+        demand(in_array($mode, ['DEFINER', 'INVOKER'], true), 'Explicit SQL SECURITY review required');
+        $role = $roles[$key] ?? null;
+        demand($role === ($mode === 'DEFINER' ? 'definer' : 'runtime'), 'Execution identity does not match SQL SECURITY');
+        if ($mode === 'INVOKER') {
+            foreach ($objects as $callerKey => $caller) {
+                if (in_array($callerKey, $excluded, true)) continue;
+                if (in_array($key, $caller['object_dependencies'] ?? [], true)) {
+                    demand(($roles[$callerKey] ?? null) === 'runtime', 'Invoker privilege context is ambiguous across object calls');
+                }
+            }
+        }
+        $required[$key] = ['role' => $role, 'phase' => 'execution', 'privileges' => $privileges];
     }
+    demand(!array_diff(array_keys($roles), array_keys($required)), 'Unexpected execution privilege identity');
     return $required;
 }
 
@@ -491,7 +669,14 @@ function privilegeDescriptor(string $privilege): array {
     return ['type'=>'COLUMN','object'=>$parts[0],'column'=>$parts[1],'privilege'=>$action,'routine_type'=>''];
 }
 function privilegeTupleKey(array $tuple): string {
-    return implode('|',[$tuple['role'],$tuple['user'],$tuple['host'],$tuple['schema'],$tuple['type'],$tuple['object'],$tuple['column'],$tuple['privilege'],$tuple['grantable'],$tuple['routine_type']??'']);
+    $fields = ['role', 'phase', 'user', 'host', 'schema', 'type', 'object', 'column', 'privilege', 'grantable', 'routine_type'];
+    demand(count($tuple) === count($fields), 'Independent privilege tuple has unexpected fields');
+    $values = [];
+    foreach ($fields as $field) {
+        demand(is_string($tuple[$field] ?? null), 'Incomplete independent privilege tuple');
+        $values[] = $tuple[$field];
+    }
+    return json_encode($values, JSON_THROW_ON_ERROR);
 }
 function expectedPrivilegeTuples(array $matrix,array $target,array $installer,array $definer,array $runtime): array {
     $schema=validateTarget($target)['database'];
@@ -500,7 +685,7 @@ function expectedPrivilegeTuples(array $matrix,array $target,array $installer,ar
     foreach ($identities as $role=>$identity) {
         foreach (($matrix['roles'][$role]['privileges']??[]) as $privilege) {
             $descriptor=privilegeDescriptor($privilege);
-            $tuples[]=array_merge(['role'=>$role,'user'=>$identity['user'],'host'=>$identity['host'],'schema'=>$schema,'grantable'=>'NO'],$descriptor);
+            $tuples[]=array_merge(['role'=>$role,'phase'=>$matrix['roles'][$role]['phase'],'user'=>$identity['user'],'host'=>$identity['host'],'schema'=>$schema,'grantable'=>'NO'],$descriptor);
         }
     }
     return $tuples;
@@ -508,16 +693,22 @@ function expectedPrivilegeTuples(array $matrix,array $target,array $installer,ar
 function verifyEffectivePrivileges(array $evidence,array $target,array $required,array $matrix,array $installer,array $definer,array $runtime): void {
     validateIdentitySeparation($installer,$definer,$runtime);
     demand(($evidence['privileges']['status']??null)==='verified','Independent privilege evidence is not verified');
+    $scope = $evidence['privileges']['complete_scope'] ?? null;
+    demand(is_array($scope) && count($scope) === 3, 'Independent privilege scope is incomplete');
+    foreach (['installer', 'definer', 'runtime'] as $role) {
+        $entry = $scope[$role] ?? [];
+        demand(($entry['global_privileges'] ?? null) === [] && ($entry['inherited_roles'] ?? null) === [] && ($entry['other_schemas'] ?? null) === [], 'Independent evidence does not confirm isolated role scope');
+    }
     $expected=expectedPrivilegeTuples($matrix,$target,$installer,$definer,$runtime);
     $requiredKeys=[];
     foreach ($required as $object=>$requirement) {
-        $role=$requirement['role']??'installer';
-        $privileges=$requirement['privileges']??$requirement;
-        demand(in_array($role,['installer','definer','runtime'],true) && is_array($privileges),'Invalid phase privilege requirement');
+        $role = $requirement['role'] ?? null;
+        $privileges = $requirement['privileges'] ?? null;
+        demand(($requirement['phase'] ?? null) === 'execution' && in_array($role, ['definer', 'runtime'], true) && is_array($privileges) && array_is_list($privileges), 'Explicit execution privilege requirement required');
         foreach ($privileges as $privilege) {
         $descriptor=privilegeDescriptor($privilege);
         $identity=['installer'=>$installer,'definer'=>$definer,'runtime'=>$runtime][$role];
-        $requiredKeys[]=privilegeTupleKey(array_merge(['role'=>$role,'user'=>$identity['user'],'host'=>$identity['host'],'schema'=>validateTarget($target)['database'],'grantable'=>'NO'],$descriptor));
+            $requiredKeys[]=privilegeTupleKey(array_merge(['role'=>$role,'phase'=>'execution','user'=>$identity['user'],'host'=>$identity['host'],'schema'=>validateTarget($target)['database'],'grantable'=>'NO'],$descriptor));
         }
     }
     $actual=$evidence['privileges']['tuples']??null;
@@ -526,58 +717,90 @@ function verifyEffectivePrivileges(array $evidence,array $target,array $required
     $expectedKeys=array_map('privilegeTupleKey',$expected);
     sort($actualKeys); sort($expectedKeys);
     demand($actualKeys===$expectedKeys,'Independent privilege evidence differs from approved matrix');
-    demand(!array_diff($requiredKeys,$actualKeys),'Installer required privilege missing from independent evidence');
+    demand(!array_diff($requiredKeys,$actualKeys),'Required execution privilege missing from independent evidence');
 }
-function verifyIndependentEvidence(string $payload,string $signature,string $trustedPublicKey,string $manifestHash,array $target,array $identities=[],string $phase='BD03_QA_PREINSTALL'): array {
-    demand(openssl_verify($payload,$signature,$trustedPublicKey,OPENSSL_ALGO_SHA256)===1,'Invalid independent evidence signature');
-    $evidence=json_decode($payload,true,512,JSON_THROW_ON_ERROR);
-    demand(($evidence['manifest_sha256']??null)===$manifestHash && validateTarget($evidence['target']??[])===$target,'Independent evidence binding mismatch');
-    demand(is_string($evidence['nonce']??null) && preg_match('/^[a-f0-9]{64}$/D',$evidence['nonce'])===1,'Independent evidence nonce missing');
-    demand(is_int($evidence['expires_at']??null) && $evidence['expires_at']>time(),'Independent evidence expired');
-    demand(($evidence['phase']??null)===$phase,'Invalid independent evidence phase');
-    demand(is_string($evidence['issuer']??null) && $evidence['issuer']!=='','Independent evidence issuer missing');
-    demand(is_int($evidence['issued_at']??null) && $evidence['issued_at']<=time(),'Independent evidence issue time invalid');
-    demand(($evidence['candidate_sha256']??null)===$manifestHash,'Independent evidence candidate binding missing');
-    if ($identities!==[]) {
-        $expected=array_map(static fn(array $identity): string=>strtolower(($identity['role']??'').'='.$identity['user'].'@'.$identity['host']),$identities);
-        $actual=$evidence['accounts']??null;
-        demand(is_array($actual) && array_map('strtolower',$actual)===$expected,'Independent evidence account coverage mismatch');
+function verifyIndependentEvidence(string $payload, string $signature, string $key, string $manifestHash, string $candidateHash, array $target, array $identities, string $phase, ?array $execution = null): array {
+    $evidence = verifySignedDocument($payload, $signature, $key, 900);
+    verifyCandidateBinding($evidence, $manifestHash, $candidateHash, $target);
+    demand(is_string($evidence['nonce'] ?? null) && preg_match('/^[a-f0-9]{64}$/D', $evidence['nonce']) === 1, 'Independent evidence nonce missing');
+    demand(($evidence['phase'] ?? null) === $phase, 'Invalid independent evidence phase');
+    demand(count($identities) === 3, 'Independent evidence requires all account identities');
+    validateIdentitySeparation(...$identities);
+    $accounts = array_map(static fn(array $identity): string => $identity['role'].'='.$identity['user'].'@'.$identity['host'], $identities);
+    demand(($evidence['accounts'] ?? null) === $accounts, 'Independent evidence account coverage mismatch');
+    if ($phase === 'BD03_QA_PREINSTALL') {
+        demand($execution === null && !isset($evidence['execution']), 'Unexpected preinstall execution binding');
+    } else {
+        demand(in_array($phase, ['BD03_QA_DBA_COMPLETED', 'BD03_QA_POSTFLIGHT'], true) && $execution !== null, 'Execution binding required');
+        demand(($evidence['execution'] ?? null) === $execution && $evidence['issued_at'] >= $execution['checkpoint_at'], 'Evidence does not match the current execution checkpoint');
     }
     return $evidence;
 }
-function consumeEvidenceNonce(string $nonce,array $target): void {
-    demand(preg_match('/^[a-f0-9]{64}$/D',$nonce)===1,'Invalid evidence nonce');
-    $base=PHP_OS_FAMILY==='Windows'?'C:\\ProgramData':'/var/lock';
-    $root=rtrim($base,"\\/").DIRECTORY_SEPARATOR.'JDS'.DIRECTORY_SEPARATOR.'BD03'.DIRECTORY_SEPARATOR.'nonces';
-    demand(is_dir($root) || mkdir($root,0700,true),'Evidence nonce directory unavailable');
-    $path=$root.DIRECTORY_SEPARATOR.hash('sha256',canonicalTargetLockKey($target).'|'.$nonce).'.used';
-    $handle=@fopen($path,'x');
-    demand(is_resource($handle),'Evidence nonce was already consumed');
-    fwrite($handle,(string)time()); fclose($handle);
+
+function reserveEvidenceNonce(string $root, string $nonce, array $target): void {
+    demand(preg_match('/^[a-f0-9]{64}$/D', $nonce) === 1, 'Invalid evidence nonce');
+    $path = $root.DIRECTORY_SEPARATOR.hash('sha256', canonicalTargetLockKey($target).'|'.$nonce).'.used';
+    $handle = @fopen($path, 'x+b');
+    demand(is_resource($handle), 'Evidence nonce already consumed or namespace unavailable');
+    try {
+        journal($handle, ['consumed_at' => time()]);
+    } finally {
+        fclose($handle);
+    }
 }
-function verifyDbaCreationEvidence(array $evidence,array $prepared,array $owner): void {
-    $dba=$evidence['dba_creation']??null;
-    demand(is_array($dba) && ($dba['status']??null)==='approved' && ($dba['set_user_permanent']??null)===false,'DBA definer creation evidence is missing or unsafe');
-    demand(($dba['definer']??null)===$owner['user'].'@'.$owner['host'],'DBA definer mismatch');
-    $expected=[];
+
+function consumeEvidenceNonce(string $nonce, array $target): void {
+    reserveEvidenceNonce(managedNamespace('nonces'), $nonce, $target);
+}
+
+function verifyDbaCreationEvidence(array $evidence, array $prepared, array $owner): void {
+    $dba = $evidence['dba_creation'] ?? null;
+    demand(is_array($dba) && ($dba['status'] ?? null) === 'approved' && ($dba['set_user_permanent'] ?? null) === false, 'DBA definer creation evidence is missing or unsafe');
+    demand(($dba['definer'] ?? null) === $owner['user'].'@'.$owner['host'], 'DBA definer mismatch');
+    $expected = [];
     foreach ($prepared as $step) {
-        if (preg_match('/^(VIEW|PROCEDURE|FUNCTION|TRIGGER):/',$step['id']??'')===1 && preg_match('/\bDEFINER\s*=/i',(string)$step['sql'])===1) $expected[$step['id']]=$step['sha256'];
+        if (creationPhase($step, $owner) === 'dba') $expected[$step['id']] = $step['sha256'];
     }
-    $actual=$dba['objects']??null;
-    demand(is_array($actual),'DBA object evidence missing');
-    demand($actual===$expected,'DBA object evidence does not cover exact definer objects');
+    demand(($dba['objects'] ?? null) === $expected, 'DBA evidence does not cover the exact definer objects');
 }
-function partitionCreationSteps(array $steps,array $installer,array $owner): array {
-    $installerSteps=[]; $dbaSteps=[];
-    foreach ($steps as $step) {
-        $hasDefiner=preg_match('/\bDEFINER\s*=/i',(string)$step['sql'])===1;
-        $phase=$step['phase']??($hasDefiner?'dba':'installer');
-        demand(in_array($phase,['installer','dba'],true),'Invalid creation phase');
-        demand($hasDefiner===(($phase==='dba')),'Creation phase does not match DEFINER ownership');
-        if ($phase==='dba') $dbaSteps[]=$step;
-        else $installerSteps[]=$step;
+
+function creationPhase(array $step, array $owner): string {
+    [$type, $name] = array_pad(explode(':', $step['id'], 2), 2, '');
+    if ($type === 'SEED') {
+        demand(isset($step['params']) && str_starts_with($step['sql'], 'INSERT INTO '), 'Invalid seed creation step');
+        return 'installer';
     }
-    return ['installer'=>$installerSteps,'dba'=>$dbaSteps];
+    $object = '(?:`'.preg_quote($name, '/').'`|'.preg_quote($name, '/').')(?=[\x09-\x0d (]|$)';
+    if ($type === 'TABLE') {
+        demand(preg_match('/\ACREATE\s+TABLE\s+'.$object.'/i', $step['sql']) === 1, 'Ambiguous table creation header');
+        return 'installer';
+    }
+    demand(in_array($type, ['VIEW', 'PROCEDURE', 'FUNCTION', 'TRIGGER'], true), 'Unsupported object type');
+    validateIdentity($owner, 'definer');
+    $definer = '`'.preg_quote($owner['user'], '/').'`\s*@\s*`'.preg_quote($owner['host'], '/').'`';
+    $header = '/\ACREATE\s+(?:ALGORITHM\s*=\s*(?:UNDEFINED|MERGE|TEMPTABLE)\s+)?DEFINER\s*=\s*'.$definer
+        .'\s+(?:SQL\s+SECURITY\s+(DEFINER|INVOKER)\s+)?'.$type.'\s+'.$object.'/i';
+    demand(preg_match($header, $step['sql'], $match) === 1, 'Ambiguous object creation header or definer mismatch');
+    $mode = $step['security_mode'] ?? null;
+    demand(in_array($mode, ['DEFINER', 'INVOKER'], true), 'Missing reviewed SQL SECURITY');
+    if ($type === 'VIEW' || $type === 'TRIGGER') {
+        demand(strtoupper(($match[1] ?? '') ?: 'DEFINER') === $mode, 'SQL SECURITY does not match reviewed mode');
+    } else {
+        demand(($match[1] ?? '') === '', 'Ambiguous routine security header');
+    }
+    return 'dba';
+}
+
+function partitionCreationSteps(array $steps, array $installer, array $owner): array {
+    validateIdentity($installer, 'installer');
+    validateIdentity($owner, 'definer');
+    $partitions = ['installer' => [], 'dba' => []];
+    foreach ($steps as $step) {
+        $phase = creationPhase($step, $owner);
+        demand(($step['phase'] ?? null) === $phase, 'Creation phase does not match structured step');
+        $partitions[$phase][] = $step;
+    }
+    return $partitions;
 }
 
 function promoteManifest(array $m,array $objects,array $approval,array $files): array {
@@ -611,13 +834,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
 function prepareSeed(array $seed,array $tables): array {
     $allowed=['estado_registro','recurso_tipo','recurso','recurso_direcciones','mst_per_clientes_tipos_id','tipos_de_documentos','sucursales','mst_per_clientes','documentos_clientes','usuarios','perfiles','perfil_usuario','perfil_recurso','inv_stock_init_lock'];
     demand(($seed['status']??null)==='approved' && isset($seed['rows']) && is_array($seed['rows']) && $seed['rows']!==[],'Invalid seed');
-    $admin=$seed['technical_admin']??null;
-    demand(is_array($admin) && is_string($admin['user_id']??null) && $admin['user_id']!=='' && ($admin['profile']??null)==='technical_admin','Missing technical administrator');
-    demand(($admin['operational_privileges']??null)===[],'Technical administrator cannot receive operational privileges');
-    demand(is_array($admin['user_reference']??null) && is_array($admin['profile_reference']??null) && is_array($admin['relation_references']??null) && $admin['relation_references']!==[],'Incomplete technical administrator references');
-    demand(seedReferenceExists($seed['rows'],$admin['user_reference'],$admin['user_id']),'Technical administrator does not exist');
-    demand(seedReferenceExists($seed['rows'],$admin['profile_reference'],$admin['profile']),'Technical administrator profile does not exist');
-    validateTechnicalAdminRelations($seed['rows'],$admin,$tables);
+    $admin = technicalAdmin($seed);
     $steps=[]; $seen=[];
     foreach ($seed['rows'] as $entry) {
         $table=$entry['table']??'';
@@ -633,48 +850,45 @@ function prepareSeed(array $seed,array $tables): array {
         $fingerprint=hash('sha256',json_encode([$table,$row],JSON_THROW_ON_ERROR));
         demand(!isset($seen[$fingerprint]),'Duplicate seed row'); $seen[$fingerprint]=true;
         $sql='INSERT INTO `'.$table.'` (`'.implode('`,`',array_keys($row)).'`) VALUES ('.implode(',',array_fill(0,count($row),'?')).')';
-        $steps[]=['id'=>'SEED:'.$table.':'.count($steps),'sql'=>$sql,'params'=>array_values($row),'sha256'=>stepHash(['sql'=>$sql,'params'=>array_values($row)])];
+        $step = ['id' => 'SEED:'.$table.':'.count($steps), 'sql' => $sql, 'params' => array_values($row), 'phase' => 'installer'];
+        $steps[] = $step + ['sha256' => stepHash($step)];
     }
+    validateTechnicalAdminRelations($seed['rows'], $admin, $tables);
     return $steps;
 }
-function validateTechnicalAdminRelations(array $rows,array $admin,array $tables): void {
-    $assignmentFound=false; $absenceFound=false;
-    foreach ($admin['relation_references'] as $relation) {
-        demand(is_array($relation) && is_string($relation['table']??null) && is_array($relation['columns']??null) && $relation['columns']!==[],'Invalid technical administrator relation');
-        demand(is_string($relation['user_column']??null) && is_string($relation['profile_column']??null),'Technical administrator relation must identify user and profile columns');
-        demand(array_key_exists($relation['user_column'],$relation['columns']) && array_key_exists($relation['profile_column'],$relation['columns']),'Technical administrator relation columns are incomplete');
-        demand($relation['columns'][$relation['profile_column']]===$admin['profile'],'Technical administrator relation does not bind the technical profile');
-        demand(in_array($relation['table'],['perfil_usuario','perfil_recurso'],true) && isset($tables[$relation['table']]),'Technical administrator relation table is outside the approved model');
-        if ($relation['table']==='perfil_usuario') {
-            demand($relation['columns'][$relation['user_column']]===$admin['user_id'],'User-profile relation does not bind the technical user');
-            demand($relation['user_column']==='usuario_id' && $relation['profile_column']==='perfil_id','User-profile relation columns do not match the model');
-            $assignmentFound=true;
-        } else {
-            demand(($relation['expect_absent']??false)===true && $relation['user_column']==='perfil_id' && $relation['profile_column']==='perfil_id','Operational profile relation must be an absence assertion');
-            $absenceFound=true;
+
+function validateTechnicalAdminRelations(array $rows, array $admin, array $tables): void {
+    $model = [
+        'usuarios' => ['ID'],
+        'perfiles' => ['id', 'Perf_Nombre'],
+        'perfil_usuario' => ['id_usuario', 'id_perfil'],
+        'perfil_recurso' => ['id_perfil'],
+    ];
+    foreach ($model as $table => $columns) {
+        foreach ($columns as $column) {
+            demand(isset($tables[$table]) && preg_match('/^\s*`'.preg_quote($column, '/').'`\s+/m', $tables[$table]) === 1, 'Missing technical administrator model column');
         }
-        foreach ($relation['columns'] as $column=>$value) demand(preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D',(string)$column)===1 && $value!==null,'Technical administrator relation contains an invalid value');
-        $found=false;
-        foreach ($rows as $entry) {
-            if (($entry['table']??null)!==$relation['table'] || !is_array($entry['values']??null)) continue;
-            $matches=true;
-            foreach ($relation['columns'] as $column=>$value) {
-                if (!array_key_exists($column,$entry['values']) || $entry['values'][$column]!==$value) {$matches=false; break;}
-            }
-            if ($matches) {$found=true; break;}
-        }
-        demand(($relation['expect_absent']??false) ? !$found : $found,'Technical administrator relation assertion failed');
     }
-    demand($assignmentFound && $absenceFound,'Technical administrator model relations are incomplete');
-}
-function seedReferenceExists(array $rows,array $reference,?string $expectedValue): bool {
-    demand(is_string($reference['table']??null) && is_string($reference['column']??null) && array_key_exists('value',$reference),'Invalid technical administrator reference');
-    demand($reference['value']!==null,'Technical administrator reference cannot be null');
-    if ($expectedValue!==null) demand($reference['value']===$expectedValue,'Technical administrator reference mismatch');
+    $users = [];
+    $names = [];
+    $assignments = [];
     foreach ($rows as $entry) {
-        if (($entry['table']??null)===$reference['table'] && is_array($entry['values']??null) && array_key_exists($reference['column'],$entry['values']) && $entry['values'][$reference['column']] === $reference['value']) return true;
+        $table = $entry['table'];
+        $row = $entry['values'];
+        foreach ($model[$table] ?? [] as $column) {
+            // Never infer a generated ID or default for an authorization relation.
+            demand(isset($row[$column]), 'Incomplete technical administrator model row');
+            if ($column !== 'Perf_Nombre') {
+                demand(is_int($row[$column]) && $row[$column] > 0, 'Invalid technical administrator model ID');
+            }
+        }
+        if ($table === 'usuarios' && $row['ID'] === $admin['user_id']) $users[] = $row['ID'];
+        if ($table === 'perfiles' && $row['id'] === $admin['profile_id']) $names[] = $row['Perf_Nombre'];
+        if ($table === 'perfil_usuario' && $row['id_usuario'] === $admin['user_id']) $assignments[] = $row['id_perfil'];
+        if ($table === 'perfil_recurso') demand($row['id_perfil'] !== $admin['profile_id'], 'Technical profile has assigned resources');
     }
-    return false;
+    demand($users === [$admin['user_id']] && $names === [$admin['profile']], 'Technical administrator references must be unique');
+    demand($assignments === [$admin['profile_id']], 'Technical user must have exactly one approved profile');
 }
 
 /** Recovery inspection is read-only; an interrupted run is never resumed automatically. */
@@ -686,18 +900,19 @@ function inspectJournal(string $path,string $manifest,array $steps): array {
 }
 
 function stepHash(array $step): string {
-    if (!isset($step['params']) && !isset($step['context'])) return hash('sha256',$step['sql']);
-    return hash('sha256',json_encode([$step['sql'],$step['params']??null,$step['context']??null],JSON_THROW_ON_ERROR));
+    if (!isset($step['params']) && !isset($step['context'])) return hash('sha256', $step['sql']);
+    return hash('sha256', json_encode([$step['id'] ?? null, $step['sql'], $step['params'] ?? null, $step['context'] ?? null, $step['phase'] ?? null, $step['security_mode'] ?? null], JSON_THROW_ON_ERROR));
 }
 function validatePrivilegeMatrix(array $matrix,array $owner,array $target,array $installer,array $runtime): void {
     demand(($matrix['status']??null)==='approved','Privilege matrix not approved');
-    $allowed=['installer'=>['CREATE','ALTER','INDEX','REFERENCES','CREATE VIEW','SHOW VIEW','CREATE ROUTINE','ALTER ROUTINE','TRIGGER','SELECT','INSERT','EXECUTE'],'definer'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE','TRIGGER'],'runtime'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE']];
+    $allowed=['installer'=>['CREATE','ALTER','INDEX','REFERENCES','SHOW VIEW','SELECT','INSERT'],'definer'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE','TRIGGER'],'runtime'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE']];
     validateIdentitySeparation($installer,$owner,$runtime);
     $schema=validateTarget($target)['database'];
     demand(!array_diff(array_keys($allowed),array_keys($matrix['roles']??[])) && !array_diff(array_keys($matrix['roles']??[]),array_keys($allowed)),'Privilege roles must be exact');
     $identities=[];
     foreach ($allowed as $role=>$privileges) {
         $entry=$matrix['roles'][$role]??[];
+        demand(($entry['phase'] ?? null) === ($role === 'installer' ? 'installation' : 'execution'), 'Privilege role phase mismatch');
         $identity=$role==='installer'?$installer:($role==='definer'?$owner:$runtime);
         $user=$entry['user']??''; $host=$entry['host']??null;
         demand($user===($identity['user']??null) && $host===($identity['host']??null),'Privilege identity mismatch');
@@ -713,7 +928,7 @@ function validatePrivilegeMatrix(array $matrix,array $owner,array $target,array 
         }
         demand(($entry['global_privileges']??null)===[] && ($entry['inherited_roles']??null)===[],'Unreviewed global privileges or inherited roles');
         demand(($entry['other_schemas']??null)===[],'Privilege references another schema');
-        demand(!array_diff(array_keys($entry),['user','host','schema','privileges','grant_option','global_privileges','inherited_roles','other_schemas']),'Unexpected privilege fields');
+        demand(!array_diff(array_keys($entry),['phase','user','host','schema','privileges','grant_option','global_privileges','inherited_roles','other_schemas']),'Unexpected privilege fields');
     }
 }
 
