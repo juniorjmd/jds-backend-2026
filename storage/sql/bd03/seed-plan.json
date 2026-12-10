@@ -38,6 +38,21 @@
       ],
       "filter_id": null,
       "opening_document_id": null
+    },
+    "recovery": {
+      "reference": "jds-docs-2026/02-base-de-datos/catalogos/inventario_respaldos.md",
+      "blob": "9c5c16ad0ee6ff3a087f5a13abb79b2843972a52",
+      "status": "private mixed backups not inspected",
+      "allowed_tables_candidates": [
+        "mst_per_clientes_tipos_id",
+        "tipos_de_documentos"
+      ],
+      "rule": "Only PO-approved technical rows and columns, no commercial or personal data, no restoration, no inferred IDs"
+    },
+    "inventory_permissions": {
+      "source": "storage/sql/2026-12-04_inventario_integridad_schema.sql",
+      "blob": "cc86d7f367b4f1eee9033e7844c5156560613d1b",
+      "grant": "none automatically"
     }
   },
   "administrator": {
@@ -56,7 +71,12 @@
     "employee_required_for_login": false,
     "employee_required_for_login_status": "proposed; verify actual login and configuration consumers",
     "operational_box_required": false,
-    "operational_box_required_status": "proposed; verify actual login and configuration consumers"
+    "operational_box_required_status": "proposed; verify actual login and configuration consumers",
+    "login_evidence": {
+      "source": "app/Modules/Auth/Services/AuthService.php",
+      "blob": "120d03751c3ee25dba2234bf63795ac5f3f94a3b",
+      "status": "static service inspection only"
+    }
   },
   "source": "COP-ORQ-ME-008-002 and COP-ORQ-ME-009-005; no invented IDs",
   "lifecycle": {
