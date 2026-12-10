@@ -244,3 +244,20 @@ function validatePrivilegeMatrix(array $matrix,array $owner): void {
         if ($role==='definer') demand($user===($owner['user']??null),'Owner mismatch');
     }
 }
+
+function verifyJournalChain(array $events, string $manifest, array $steps): array {
+    if (!preg_match('/^[a-f0-9]{64}$/D',$manifest)) throw new RuntimeException('Invalid manifest');
+    $prev=$manifest; $index=0; $started=false; $failed=false;
+    foreach ($events as $event) {
+        if ($failed || !isset($steps[$index]) || ($event['manifest']??null)!==$manifest || ($event['prev']??null)!==$prev || ($event['id']??null)!==$steps[$index]['id'] || ($event['step_hash']??null)!==$steps[$index]['sha256']) throw new RuntimeException('Journal binding mismatch');
+        $hash=$event['hash']??''; unset($event['hash']);
+        if (!hash_equals(hash('sha256',json_encode($event,JSON_THROW_ON_ERROR)), $hash)) throw new RuntimeException('Journal hash mismatch');
+        $state=$event['event']??null;
+        if (!$started && $state==='started') $started=true;
+        elseif ($started && $state==='completed') {$started=false; ++$index;}
+        elseif ($started && $state==='failed') $failed=true;
+        else throw new RuntimeException('Invalid transition');
+        $prev=$hash;
+    }
+    return ['completed'=>$index,'incomplete'=>$started||$index<count($steps),'automatic_resume'=>false];
+}
