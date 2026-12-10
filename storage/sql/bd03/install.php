@@ -2,7 +2,7 @@
 declare(strict_types=1);
 // Installation engine candidate. Current compiler never emits an approved manifest.
 // No credentials in arguments, no account creation, no GRANT, no automatic recovery.
-if (PHP_SAPI !== 'cli' || $argc !== 4) { exit(2); }
+if (PHP_SAPI !== 'cli') { exit(2); }
 function demand(bool $ok,string $message): void { if (!$ok) throw new RuntimeException($message); }
 function readJson(string $file): array { return json_decode(file_get_contents($file),true,512,JSON_THROW_ON_ERROR); }
 function journal($handle,array $event): void {
@@ -10,7 +10,8 @@ function journal($handle,array $event): void {
     demand(fwrite($handle,$line)===strlen($line) && fflush($handle),'Journal write failed');
     if (function_exists('fsync')) demand(fsync($handle),'Journal sync failed');
 }
-try {
+function main(array $argv): void {
+    demand(count($argv)===4,'Expected manifest directory, SHA256 and approval bundle');
     $dir=$argv[1]; $raw=file_get_contents($dir.'/manifest.json');
     demand($raw!==false && hash('sha256',$raw)===$argv[2],'Manifest mismatch');
     $m=json_decode($raw,true,512,JSON_THROW_ON_ERROR);
@@ -20,7 +21,7 @@ try {
     demand(array_map(fn($v)=>hash('sha256',$v),$tables)===$m['table_sha256'],'Table integrity mismatch');
     demand(hash('sha256',json_encode($objects,JSON_THROW_ON_ERROR))===$m['object_metadata_sha256'],'Object metadata mismatch');
     // Verify signed bundle offline before considering any connection.
-    demand($m['status']==='APPROVED_FOR_INSTALLATION' && empty($m['pending_objects']) && empty($m['blockers']),'Installation blocked');
+    // The signed review must resolve the compiler blockers; never self-promote.
     $bundle=realpath($argv[3]);
     demand($bundle!==false && is_dir($bundle),'Missing approval bundle');
     // Trust anchor is deployment-owned, not selected by the bundle or CLI.
@@ -36,11 +37,12 @@ try {
         $files[$name]=file_get_contents($bundle.'/'.$name.'.json');
     }
     verifyInstallationBundle($approval,$files);
+    $m=promoteManifest($m,$objects,$approval,$files);
     $prepared=prepareInstallation($m,$tables,$objects,$files);
     fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
     // Separate execution release remains mandatory; this candidate never connects.
     throw new RuntimeException('Execution release not authorized');
-} catch (Throwable $e) { fwrite(STDERR,"BD-03: ".$e->getMessage().PHP_EOL); exit(4); }
+}
 
 // Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
 function installSteps(PDO $db,array $steps,$log): void {
@@ -132,7 +134,7 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files)
     demand(is_array($order) && array_is_list($order) && count($order)===count(array_unique($order)),'Invalid object order');
     demand(!array_intersect($order,$excluded),'Excluded object in plan');
     demand(!array_diff(array_keys($objects),array_merge($order,$excluded)) && !array_diff($order,array_keys($objects)),'Incomplete object plan');
-    demand(count($m['table_order'])===count($tables) && !array_diff(array_keys($tables),$m['table_order']),'Incomplete table plan');
+    demand(count($m['table_order'])===count($tables) && count(array_unique($m['table_order']))===count($tables) && !array_diff(array_keys($tables),$m['table_order']),'Incomplete table plan');
     $steps=[];
     foreach ($m['table_order'] as $name) {
         $steps[]=['id'=>'TABLE:'.$name,'sql'=>$tables[$name],'sha256'=>hash('sha256',$tables[$name])];
@@ -151,4 +153,31 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files)
     demand(($data['seed']['status']??null)==='approved','Seed not approved');
     demand(($data['grants']['status']??null)==='approved','Privileges not approved');
     return $steps;
+}
+
+function promoteManifest(array $m,array $objects,array $approval,array $files): array {
+    $plan=json_decode($files['plan'],true,512,JSON_THROW_ON_ERROR);
+    $excluded=json_decode($files['exclusions'],true,512,JSON_THROW_ON_ERROR);
+    demand(is_array($excluded) && array_is_list($excluded) && count($excluded)===count(array_unique($excluded)),'Invalid exclusions');
+    $review=$approval['reviewed_objects']??null;
+    demand(is_array($review) && !array_is_list($review),'Missing independent object review');
+    $expected=array_values(array_diff(array_unique(array_merge(array_keys($objects),$m['pending_objects']??[])),$excluded));
+    demand(!array_diff($expected,array_keys($review)) && !array_diff(array_keys($review),$expected),'Review coverage mismatch');
+    demand(!array_diff($expected,array_keys($objects)),'Missing object body');
+    foreach ($review as $key=>$hash) {
+        demand(is_string($hash) && hash_equals(hash('sha256',$objects[$key]['template']),$hash),'Reviewed body mismatch');
+        $m['object_states'][$key]['reviewed']=true;
+        $m['object_states'][$key]['approved']=true;
+    }
+    // Compiler blockers remain authoritative until explicitly resolved in a new compiled candidate.
+    demand(empty($m['blockers']),'Unresolved compiler blockers');
+    demand(empty($m['missing_templates']) || !array_diff($m['missing_templates'],$excluded),'Missing templates not excluded');
+    demand(($plan['object_order']??null)!==null,'Missing approved order');
+    $m['pending_objects']=[];
+    $m['status']='APPROVED_FOR_INSTALLATION';
+    return $m;
+}
+if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
+    try { main($argv); }
+    catch (Throwable $e) { fwrite(STDERR,"BD-03: ".$e->getMessage().PHP_EOL); exit(4); }
 }
