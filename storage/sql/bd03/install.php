@@ -241,7 +241,10 @@ function validatePrivilegeMatrix(array $matrix,array $owner): void {
         $identities[]=strtolower($user);
         demand(($entry['schema']??null)==='jds_carwash_ux' && ($entry['grant_option']??null)===false,'Invalid privilege scope');
         demand(is_array($entry['privileges']??null)&&!array_diff($entry['privileges'],$privileges),'Forbidden privilege');
-        if ($role==='definer') demand($user===($owner['user']??null),'Owner mismatch');
+        $host=$entry['host']??null;
+        demand(in_array($host,['localhost','127.0.0.1'],true),'Invalid role host');
+        demand(($entry['global_privileges']??null)===[] && ($entry['inherited_roles']??null)===[],'Unreviewed global privileges or inherited roles');
+        if ($role==='definer') demand($user===($owner['user']??null) && $host===($owner['host']??null),'Owner mismatch');
     }
 }
 
