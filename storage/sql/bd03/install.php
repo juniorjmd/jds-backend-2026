@@ -11,13 +11,40 @@ function journal($handle,array $event): void {
     if (function_exists('fsync')) demand(fsync($handle),'Journal sync failed');
 }
 function validateTarget(array $target): array {
-    demand(isset($target['host'],$target['database'],$target['tenant'],$target['port']),'Incomplete authorized target');
-    demand(!array_diff(array_keys($target),['host','database','tenant','port']),'Unexpected target fields');
+    demand(isset($target['host'],$target['database'],$target['tenant'],$target['port'],$target['version']),'Incomplete authorized target');
+    demand(!array_diff(array_keys($target),['host','database','tenant','port','version']),'Unexpected target fields');
     demand(is_string($target['host']) && in_array($target['host'],['localhost','127.0.0.1'],true),'Unauthorized target host');
     demand(is_string($target['database']) && preg_match('/^[A-Za-z0-9_]+$/D',$target['database'])===1,'Invalid target database');
     demand(is_string($target['tenant']) && preg_match('/^[A-Za-z0-9_-]+$/D',$target['tenant'])===1,'Invalid target tenant');
     demand(is_int($target['port']) && $target['port']>=1 && $target['port']<=65535,'Invalid target port');
-    return ['host'=>$target['host'],'database'=>$target['database'],'tenant'=>$target['tenant'],'port'=>$target['port']];
+    demand(is_string($target['version']) && preg_match('/^11\.5\.2$/D',$target['version'])===1,'Unauthorized MariaDB version');
+    return ['host'=>$target['host'],'database'=>$target['database'],'tenant'=>$target['tenant'],'port'=>$target['port'],'version'=>$target['version']];
+}
+function validateIdentity(array $identity,string $role): void {
+    demand(($identity['role']??null)===$role,'Invalid '.$role.' identity role');
+    demand(is_string($identity['user']??null) && preg_match('/^[A-Za-z0-9_]+$/D',$identity['user'])===1 && strtolower($identity['user'])!=='root','Invalid '.$role.' identity user');
+    demand(is_string($identity['host']??null) && in_array($identity['host'],['localhost','127.0.0.1'],true),'Invalid '.$role.' identity host');
+}
+function validateIdentitySeparation(array $installer,array $definer,array $runtime): void {
+    validateIdentity($installer,'installer');
+    validateIdentity($definer,'definer');
+    validateIdentity($runtime,'runtime');
+    $identities=[strtolower($installer['user'].'@'.$installer['host']),strtolower($definer['user'].'@'.$definer['host']),strtolower($runtime['user'].'@'.$runtime['host'])];
+    demand(count($identities)===count(array_unique($identities)),'Installer, definer and runtime identities must differ');
+}
+function acquireTargetLock(array $target) {
+    $target=validateTarget($target);
+    $dir=getenv('BD03_LOCK_DIR') ?: sys_get_temp_dir();
+    demand(is_dir($dir),'Target lock directory unavailable');
+    $path=$dir.DIRECTORY_SEPARATOR.'bd03-'.hash('sha256',json_encode($target,JSON_THROW_ON_ERROR)).'.lock';
+    $handle=fopen($path,'c+b');
+    demand(is_resource($handle) && flock($handle,LOCK_EX|LOCK_NB),'Target is already locked');
+    fwrite($handle,json_encode($target,JSON_THROW_ON_ERROR).PHP_EOL);
+    fflush($handle);
+    return $handle;
+}
+function releaseTargetLock($handle): void {
+    if (is_resource($handle)) { flock($handle,LOCK_UN); fclose($handle); }
 }
 function main(array $argv): void {
     demand(in_array(count($argv),[4,5],true),'Expected manifest directory, SHA256, approval bundle and optional --execute');
@@ -43,12 +70,12 @@ function main(array $argv): void {
     demand(is_string($key) && is_string($payload) && is_string($signature),'Missing approval material');
     $approval=verifyApproval($payload,$signature,$key,$argv[2],$target);
     $files=[];
-    foreach (['seed','context','plan','grants','owner','exclusions'] as $name) {
+    foreach (['seed','context','plan','grants','owner','installer','runtime','exclusions'] as $name) {
         $files[$name]=file_get_contents($bundle.'/'.$name.'.json');
     }
     verifyInstallationBundle($approval,$files);
     $m=promoteManifest($m,$objects,$approval,$files);
-    $prepared=prepareInstallation($m,$tables,$objects,$files);
+    $prepared=prepareInstallation($m,$tables,$objects,$files,$target);
     if (count($argv)===4) {
         fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','target'=>$target,'steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
         return;
@@ -56,23 +83,32 @@ function main(array $argv): void {
     demand(getenv('BD03_EXECUTION_RELEASE')==='1','Execution release is not enabled');
     demand(($approval['execution_authorized']??false)===true,'Independent execution approval required');
     $owner=json_decode($files['owner'],true,512,JSON_THROW_ON_ERROR);
+    $installer=json_decode($files['installer'],true,512,JSON_THROW_ON_ERROR);
+    $runtime=json_decode($files['runtime'],true,512,JSON_THROW_ON_ERROR);
+    validateIdentitySeparation($installer,$owner,$runtime);
     $password=getenv('BD03_INSTALLER_PASSWORD');
     demand(is_string($password) && $password!=='','Installer password must be supplied by environment');
-    $db=connectInstaller($target,$owner['user']??'',$password);
-    preflight($db,$target);
-    $required=requiredPrivileges($objects);
-    verifyEffectivePrivileges($db,$target,$required);
-    $journalPath=getenv('BD03_JOURNAL_PATH');
-    demand(is_string($journalPath) && $journalPath!=='','Journal path must be supplied by environment');
-    $handle=fopen($journalPath,'c+b');
-    demand(is_resource($handle),'Unable to open journal');
+    $lock=acquireTargetLock($target);
+    $db=null;
     try {
-        demand(fstat($handle)['size']===0,'Existing journal requires recovery review');
-        installSteps($db,$prepared,$handle,$argv[2]);
+        $db=connectInstaller($target,$installer['user']??'',$password);
+        preflight($db,$target);
+        $required=requiredPrivileges($objects);
+        verifyEffectivePrivileges($db,$target,$required,$installer,$owner,$runtime);
+        $journalPath=getenv('BD03_JOURNAL_PATH');
+        demand(is_string($journalPath) && $journalPath!=='','Journal path must be supplied by environment');
+        $handle=fopen($journalPath,'c+b');
+        demand(is_resource($handle),'Unable to open journal');
+        try {
+            demand(fstat($handle)['size']===0,'Existing journal requires recovery review');
+            installSteps($db,$prepared,$handle,$argv[2]);
+        } finally {
+            fclose($handle);
+        }
+        postflight($db,$target,$m['expected_counts']??[],$objects,$installer,$owner,$runtime);
     } finally {
-        fclose($handle);
+        releaseTargetLock($lock);
     }
-    postflight($db,$target,$m['expected_counts']??[]);
     fwrite(STDOUT,json_encode(['status'=>'INSTALLED','target'=>$target,'steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
 }
 
@@ -94,10 +130,17 @@ function installSteps(PDO $db,array $steps,$log,string $manifest): void {
             throw new RuntimeException('RECOVERY_REQUIRED: isolate target; no automatic rollback or resume');
         }
     }
+    fflush($log);
+    rewind($log);
+    $events=[];
+    while (($line=fgets($log))!==false) $events[]=json_decode($line,true,512,JSON_THROW_ON_ERROR);
+    verifyJournalChain($events,$manifest,$steps);
+    fseek($log,0,SEEK_END);
 }
 function inspectTarget(PDO $db,array $target): array {
     $identity=$db->query('SELECT DATABASE() AS db, @@port AS port, VERSION() AS version')->fetch(PDO::FETCH_ASSOC);
-    demand($identity['db']===$target['database'] && (int)$identity['port']===$target['port'],'Server identity mismatch');
+    $effectiveVersion=preg_replace('/-MariaDB$/','',(string)$identity['version']);
+    demand($identity['db']===$target['database'] && (int)$identity['port']===$target['port'] && $effectiveVersion===$target['version'],'Server identity mismatch');
     $counts=[];
     foreach (['tables'=>"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",'views'=>"SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE()", 'routines'=>"SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()", 'triggers'=>"SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()"] as $key=>$sql) {
         $counts[$key]=(int)$db->query($sql)->fetchColumn();
@@ -105,9 +148,44 @@ function inspectTarget(PDO $db,array $target): array {
     return $counts;
 }
 function preflight(PDO $db,array $target): void { demand(array_sum(inspectTarget($db,$target))===0,'RECOVERY_REQUIRED: target not empty'); }
-function postflight(PDO $db,array $target,array $expected): void {
+function postflight(PDO $db,array $target,array $expected,array $objects,array $installer,array $owner,array $runtime): void {
     demand($expected!==[] && inspectTarget($db,$target)===$expected,'Postflight count mismatch; isolate target');
     demand((int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE<>'InnoDB'")->fetchColumn()===0,'Non-InnoDB table');
+    validateIdentitySeparation($installer,$owner,$runtime);
+    verifyObjectInventory($db,$target,array_keys($objects),$owner);
+    verifyTechnicalTables($db,$target,['estado_registro','perfiles','perfil_usuario','perfil_recurso']);
+}
+function verifyObjectInventory(PDO $db,array $target,array $expected,array $definer): void {
+    $schema=validateTarget($target)['database'];
+    $actual=[];
+    foreach ([
+        'VIEW'=>"SELECT TABLE_NAME AS object_name, DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?",
+        'PROCEDURE'=>"SELECT ROUTINE_NAME AS object_name, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='PROCEDURE'",
+        'FUNCTION'=>"SELECT ROUTINE_NAME AS object_name, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='FUNCTION'",
+        'TRIGGER'=>"SELECT TRIGGER_NAME AS object_name, DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?",
+    ] as $type=>$sql) {
+        $statement=$db->prepare($sql);
+        $statement->execute([$schema]);
+        while ($row=$statement->fetch(PDO::FETCH_ASSOC)) {
+            demand($row['DEFINER']===$definer['user'].'@'.$definer['host'],'Unexpected object definer');
+            $actual[]=$type.':'.$row['object_name'];
+        }
+    }
+    sort($actual); $expected=array_keys(array_flip($expected)); sort($expected);
+    demand($actual===$expected,'Postflight object inventory mismatch');
+}
+function verifyTechnicalTables(PDO $db,array $target,array $tables): void {
+    $schema=validateTarget($target)['database'];
+    foreach ($tables as $table) {
+        $statement=$db->prepare('SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE=\'BASE TABLE\' AND ENGINE=\'InnoDB\'');
+        $statement->execute([$schema,$table]);
+        demand((int)$statement->fetchColumn()===1,'Missing technical table '.$table);
+    }
+    foreach (['estado_registro','perfiles'] as $table) {
+        $statement=$db->prepare('SELECT COUNT(*) FROM `'.$table.'`');
+        $statement->execute();
+        demand((int)$statement->fetchColumn()>0,'Missing technical rows in '.$table);
+    }
 }
 
 /** Candidate integration primitives; CLI remains disabled until trusted approval is provisioned. */
@@ -163,7 +241,7 @@ function verifyInstallationBundle(array $approval,array $files): void {
     demand(count($approval['artifact_sha256'])===count($required),'Unexpected signed artifact');
 }
 
-function prepareInstallation(array $m,array $tables,array $objects,array $files): array {
+function prepareInstallation(array $m,array $tables,array $objects,array $files,array $target): array {
     $data=array_map(fn($v)=>json_decode($v,true,512,JSON_THROW_ON_ERROR),$files);
     $owner=$data['owner'];
     $excluded=$data['exclusions'];
@@ -190,7 +268,9 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files)
     }
     demand(($data['seed']['status']??null)==='approved','Seed not approved');
     demand(($data['grants']['status']??null)==='approved','Privileges not approved');
-    validatePrivilegeMatrix($data['grants'],$owner);
+    $installer=$data['installer']; $runtime=$data['runtime'];
+    validateIdentitySeparation($installer,$owner,$runtime);
+    validatePrivilegeMatrix($data['grants'],$owner,$target,$installer,$runtime);
     return array_merge($steps,prepareSeed($data['seed'],$tables));
 }
 
@@ -212,9 +292,16 @@ function assertEffectivePrivileges(array $required,array $effective): void {
     }
 }
 
-function verifyEffectivePrivileges(PDO $db,array $target,array $required): void {
+function verifyEffectivePrivileges(PDO $db,array $target,array $required,array $installer,array $definer,array $runtime): void {
     $schema=validateTarget($target)['database'];
     $effective=[];
+    validateIdentitySeparation($installer,$definer,$runtime);
+    $allowed=[];
+    foreach ($required as $privileges) foreach ($privileges as $privilege) $allowed[strtoupper($privilege)]=true;
+    $global=$db->query("SELECT PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE <> 'USAGE'")->fetchAll(PDO::FETCH_COLUMN);
+    demand($global===[],'Global privilege detected');
+    $role=$db->query('SELECT CURRENT_ROLE()')->fetchColumn();
+    demand($role===null || strtoupper((string)$role)==='NONE','Inherited role detected');
     $queries=[
         'SELECT PRIVILEGE_TYPE, TABLE_NAME FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = ? AND GRANTEE = CONCAT(CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), 1), CHAR(39), CHAR(64), CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), -1), CHAR(39))',
         'SELECT PRIVILEGE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINE_PRIVILEGES WHERE ROUTINE_SCHEMA = ? AND GRANTEE = CONCAT(CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), 1), CHAR(39), CHAR(64), CHAR(39), SUBSTRING_INDEX(CURRENT_USER(), CHAR(64), -1), CHAR(39))',
@@ -223,9 +310,14 @@ function verifyEffectivePrivileges(PDO $db,array $target,array $required): void 
         $statement=$db->prepare($sql);
         $statement->execute([$schema]);
         while ($row=$statement->fetch(PDO::FETCH_ASSOC)) {
-            $effective[strtoupper($row['PRIVILEGE_TYPE']).':'.$row[array_key_exists('TABLE_NAME',$row)?'TABLE_NAME':'ROUTINE_NAME']]=true;
+            $privilege=strtoupper($row['PRIVILEGE_TYPE']);
+            demand(isset($allowed[$privilege]),'Excess effective privilege detected');
+            $effective[$privilege.':'.$row[array_key_exists('TABLE_NAME',$row)?'TABLE_NAME':'ROUTINE_NAME']]=true;
         }
     }
+    $schemaStatement=$db->prepare('SELECT TABLE_SCHEMA FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = CURRENT_USER()');
+    $schemaStatement->execute();
+    while ($row=$schemaStatement->fetch(PDO::FETCH_ASSOC)) demand($row['TABLE_SCHEMA']===$schema,'Privilege references another schema');
     assertEffectivePrivileges($required,$effective);
 }
 
@@ -260,6 +352,9 @@ if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
 function prepareSeed(array $seed,array $tables): array {
     $allowed=['estado_registro','recurso_tipo','recurso','recurso_direcciones','mst_per_clientes_tipos_id','tipos_de_documentos','sucursales','mst_per_clientes','documentos_clientes','usuarios','perfiles','perfil_usuario','perfil_recurso','inv_stock_init_lock'];
     demand(($seed['status']??null)==='approved' && isset($seed['rows']) && is_array($seed['rows']),'Invalid seed');
+    $admin=$seed['technical_admin']??null;
+    demand(is_array($admin) && is_string($admin['user_id']??null) && $admin['user_id']!=='' && ($admin['profile']??null)==='technical_admin','Missing technical administrator');
+    demand(($admin['operational_privileges']??null)===[],'Technical administrator cannot receive operational privileges');
     $steps=[]; $seen=[];
     foreach ($seed['rows'] as $entry) {
         $table=$entry['table']??'';
@@ -281,45 +376,36 @@ function prepareSeed(array $seed,array $tables): array {
 }
 
 /** Recovery inspection is read-only; an interrupted run is never resumed automatically. */
-function inspectJournal(string $path,?string $manifest=null,?array $steps=null): array {
+function inspectJournal(string $path,string $manifest,array $steps): array {
     $lines=file($path,FILE_IGNORE_NEW_LINES);
     demand(is_array($lines),'Journal unavailable');
-    if ($manifest!==null || $steps!==null) {
-        demand($manifest!==null && $steps!==null,'Journal verification requires manifest and steps');
-        $events=array_map(static fn(string $line): array=>json_decode($line,true,512,JSON_THROW_ON_ERROR),$lines);
-        return verifyJournalChain($events,$manifest,$steps);
-    }
-    $states=[];
-    foreach ($lines as $line) {
-        $event=json_decode($line,true,512,JSON_THROW_ON_ERROR);
-        $id=$event['id']??''; $state=$event['event']??'';
-        demand(is_string($id)&&$id!=='' && in_array($state,['started','completed','failed'],true),'Invalid journal event');
-        demand($state==='started' ? !isset($states[$id]) : (($states[$id]['event']??null)==='started' && $states[$id]['sha256']===$event['sha256']),'Invalid journal transition');
-        $states[$id]=$event;
-    }
-    return ['status'=>'RECOVERY_REVIEW_REQUIRED','steps'=>count($states),'incomplete'=>array_keys(array_filter($states,fn($v)=>$v['event']!=='completed')),'automatic_resume'=>false];
+    $events=array_map(static fn(string $line): array=>json_decode($line,true,512,JSON_THROW_ON_ERROR),$lines);
+    return verifyJournalChain($events,$manifest,$steps);
 }
 
 function stepHash(array $step): string {
     if (!isset($step['params']) && !isset($step['context'])) return hash('sha256',$step['sql']);
     return hash('sha256',json_encode([$step['sql'],$step['params']??null,$step['context']??null],JSON_THROW_ON_ERROR));
 }
-function validatePrivilegeMatrix(array $matrix,array $owner): void {
+function validatePrivilegeMatrix(array $matrix,array $owner,array $target,array $installer,array $runtime): void {
     demand(($matrix['status']??null)==='approved','Privilege matrix not approved');
     $allowed=['installer'=>['CREATE','ALTER','INDEX','REFERENCES','CREATE VIEW','SHOW VIEW','CREATE ROUTINE','ALTER ROUTINE','TRIGGER','SELECT','INSERT','EXECUTE'],'definer'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE','TRIGGER'],'runtime'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE']];
+    validateIdentitySeparation($installer,$owner,$runtime);
+    $schema=validateTarget($target)['database'];
+    demand(!array_diff(array_keys($allowed),array_keys($matrix['roles']??[])) && !array_diff(array_keys($matrix['roles']??[]),array_keys($allowed)),'Privilege roles must be exact');
     $identities=[];
     foreach ($allowed as $role=>$privileges) {
         $entry=$matrix['roles'][$role]??[];
-        $user=$entry['user']??'';
-        demand(is_string($user)&&preg_match('/^[A-Za-z0-9_]+$/D',$user)===1&&strtolower($user)!=='root','Invalid role identity');
+        $identity=$role==='installer'?$installer:($role==='definer'?$owner:$runtime);
+        $user=$entry['user']??''; $host=$entry['host']??null;
+        demand($user===($identity['user']??null) && $host===($identity['host']??null),'Privilege identity mismatch');
         demand(!in_array(strtolower($user),$identities,true),'Role identity reused');
         $identities[]=strtolower($user);
-        demand(($entry['schema']??null)==='jds_carwash_ux' && ($entry['grant_option']??null)===false,'Invalid privilege scope');
-        demand(is_array($entry['privileges']??null)&&!array_diff($entry['privileges'],$privileges),'Forbidden privilege');
-        $host=$entry['host']??null;
-        demand(in_array($host,['localhost','127.0.0.1'],true),'Invalid role host');
+        demand(($entry['schema']??null)===$schema && ($entry['grant_option']??null)===false,'Invalid privilege scope');
+        demand(is_array($entry['privileges']??null) && count($entry['privileges'])===count(array_unique($entry['privileges'])) && !array_diff($entry['privileges'],$privileges),'Forbidden privilege');
         demand(($entry['global_privileges']??null)===[] && ($entry['inherited_roles']??null)===[],'Unreviewed global privileges or inherited roles');
-        if ($role==='definer') demand($user===($owner['user']??null) && $host===($owner['host']??null),'Owner mismatch');
+        demand(($entry['other_schemas']??null)===[],'Privilege references another schema');
+        demand(!array_diff(array_keys($entry),['user','host','schema','privileges','grant_option','global_privileges','inherited_roles','other_schemas']),'Unexpected privilege fields');
     }
 }
 
