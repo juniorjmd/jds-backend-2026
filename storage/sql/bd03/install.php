@@ -66,7 +66,8 @@ function renderObject(array $object,array $approved,string $owner,string $host):
     $sql=$object['template'];
     demand(substr_count($sql,'{{TENANT_DEFINER}}')===1,'Invalid owner marker');
     $sql=str_replace('{{TENANT_DEFINER}}',"`".$owner."`@`".$host."`",$sql);
-    foreach (['ID_TIPO_DOCUMENTO_FILTER','ID_DOCUMENTO_APERTURA_CAJA','ID_EMPLEADO_FALLBACK_SIN_RELACION'] as $marker) {
+    demand(!str_contains($sql,'{{ID_EMPLEADO_FALLBACK_SIN_RELACION}}'),'D04 requires a reviewed employee relation, not a fallback ID');
+    foreach (['ID_TIPO_DOCUMENTO_FILTER','ID_DOCUMENTO_APERTURA_CAJA'] as $marker) {
         if (str_contains($sql,'{{'.$marker.'}}')) {
             demand(isset($approved[$marker]) && is_int($approved[$marker]) && $approved[$marker]>0,'Unresolved approved identifier');
             $sql=str_replace('{{'.$marker.'}}',(string)$approved[$marker],$sql);
@@ -88,4 +89,18 @@ function applyCreationContext(PDO $db,array $context): void {
     $db->exec('SET SESSION sql_mode='.$db->quote($context['sql_mode']));
     $db->exec('SET SESSION character_set_client='.$db->quote($context['character_set_client']));
     $db->exec('SET SESSION collation_connection='.$db->quote($context['collation_connection']));
+}
+
+/** Offline verification of all independently signed installation inputs.
+ * The caller must obtain the trusted key outside the artifact directory.
+ * No database access is performed by this function.
+ */
+function verifyInstallationBundle(array $approval,array $files): void {
+    $required=['seed','context','plan','grants','owner','exclusions'];
+    demand(isset($approval['artifact_sha256']) && is_array($approval['artifact_sha256']),'Missing signed artifact hashes');
+    foreach ($required as $key) {
+        demand(isset($files[$key],$approval['artifact_sha256'][$key]) && is_string($files[$key]) && is_string($approval['artifact_sha256'][$key]),'Missing signed artifact');
+        demand(hash_equals($approval['artifact_sha256'][$key],hash('sha256',$files[$key])),'Signed artifact mismatch');
+    }
+    demand(count($approval['artifact_sha256'])===count($required),'Unexpected signed artifact');
 }
