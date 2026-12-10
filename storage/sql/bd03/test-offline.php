@@ -8,8 +8,8 @@ $tables=['estado_registro'=>"CREATE TABLE `estado_registro` (\n `id` int NOT NUL
 $row=['table'=>'estado_registro','values'=>['id'=>1,'estado'=>'A']];
 $seed=['status'=>'approved','rows'=>[$row]];
 $s=prepareSeed($seed,$tables);
-test(count($s)===1 && $s[0]['params']===[1,'A']);
-test(str_contains($s[0]['sql'],'VALUES (?,?)'));
+test(count($s)===1 && $s[0]['params']===['A',1]);
+test(str_contains($s[0]['sql'],'(`estado`,`id`) VALUES (?,?)'));
 rejects(fn()=>prepareSeed(['status'=>'approved','rows'=>[$row,$row]],$tables));
 rejects(fn()=>prepareSeed(['status'=>'approved','rows'=>[['table'=>'session','values'=>['id'=>1]]]],$tables));
 rejects(fn()=>prepareSeed(['status'=>'approved','rows'=>[['table'=>'estado_registro','values'=>['unknown'=>1]]]],$tables));
