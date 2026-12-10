@@ -41,7 +41,8 @@ function main(array $argv): void {
     $prepared=prepareInstallation($m,$tables,$objects,$files);
     fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
     // Separate execution release remains mandatory; this candidate never connects.
-    throw new RuntimeException('Execution release not authorized');
+    // Offline CLI success is not permission to connect or execute.
+    return;
 }
 
 // Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
@@ -205,4 +206,19 @@ function prepareSeed(array $seed,array $tables): array {
         $steps[]=['id'=>'SEED:'.$table.':'.count($steps),'sql'=>$sql,'params'=>array_values($row),'sha256'=>hash('sha256',$sql)];
     }
     return $steps;
+}
+
+/** Recovery inspection is read-only; an interrupted run is never resumed automatically. */
+function inspectJournal(string $path): array {
+    $lines=file($path,FILE_IGNORE_NEW_LINES);
+    demand(is_array($lines),'Journal unavailable');
+    $states=[];
+    foreach ($lines as $line) {
+        $event=json_decode($line,true,512,JSON_THROW_ON_ERROR);
+        $id=$event['id']??''; $state=$event['event']??'';
+        demand(is_string($id)&&$id!=='' && in_array($state,['started','completed','failed'],true),'Invalid journal event');
+        demand($state==='started' ? !isset($states[$id]) : (($states[$id]['event']??null)==='started' && $states[$id]['sha256']===$event['sha256']),'Invalid journal transition');
+        $states[$id]=$event;
+    }
+    return ['status'=>'RECOVERY_REVIEW_REQUIRED','steps'=>count($states),'incomplete'=>array_keys(array_filter($states,fn($v)=>$v['event']!=='completed')),'automatic_resume'=>false];
 }
