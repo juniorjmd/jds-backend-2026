@@ -19,9 +19,27 @@ try {
     $objects=readJson($dir.'/object-templates.json');
     demand(array_map(fn($v)=>hash('sha256',$v),$tables)===$m['table_sha256'],'Table integrity mismatch');
     demand(hash('sha256',json_encode($objects,JSON_THROW_ON_ERROR))===$m['object_metadata_sha256'],'Object metadata mismatch');
-    // Deliberately fail before any connection: approval integration is not yet authorized.
+    // Verify signed bundle offline before considering any connection.
     demand($m['status']==='APPROVED_FOR_INSTALLATION' && empty($m['pending_objects']) && empty($m['blockers']),'Installation blocked');
-    throw new RuntimeException('Independent approval verification and seed contract not implemented; connection disabled');
+    $bundle=realpath($argv[3]);
+    demand($bundle!==false && is_dir($bundle),'Missing approval bundle');
+    // Trust anchor is deployment-owned, not selected by the bundle or CLI.
+    $trustPath=__DIR__.'/../../../../config/bd03-trust/public.pem';
+    demand(is_file($trustPath),'Independent trust anchor not provisioned');
+    $key=file_get_contents($trustPath);
+    $payload=file_get_contents($bundle.'/approval.json');
+    $signature=file_get_contents($bundle.'/approval.sig');
+    demand(is_string($key) && is_string($payload) && is_string($signature),'Missing approval material');
+    $approval=verifyApproval($payload,$signature,$key,$argv[2]);
+    $files=[];
+    foreach (['seed','context','plan','grants','owner','exclusions'] as $name) {
+        $files[$name]=file_get_contents($bundle.'/'.$name.'.json');
+    }
+    verifyInstallationBundle($approval,$files);
+    $prepared=prepareInstallation($m,$tables,$objects,$files);
+    fwrite(STDOUT,json_encode(['status'=>'VERIFIED_OFFLINE','steps'=>count($prepared)],JSON_THROW_ON_ERROR).PHP_EOL);
+    // Separate execution release remains mandatory; this candidate never connects.
+    throw new RuntimeException('Execution release not authorized');
 } catch (Throwable $e) { fwrite(STDERR,"BD-03: ".$e->getMessage().PHP_EOL); exit(4); }
 
 // Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
@@ -103,4 +121,34 @@ function verifyInstallationBundle(array $approval,array $files): void {
         demand(hash_equals($approval['artifact_sha256'][$key],hash('sha256',$files[$key])),'Signed artifact mismatch');
     }
     demand(count($approval['artifact_sha256'])===count($required),'Unexpected signed artifact');
+}
+
+function prepareInstallation(array $m,array $tables,array $objects,array $files): array {
+    $data=array_map(fn($v)=>json_decode($v,true,512,JSON_THROW_ON_ERROR),$files);
+    $owner=$data['owner'];
+    $excluded=$data['exclusions'];
+    demand(is_array($excluded) && array_is_list($excluded),'Invalid exclusions');
+    $order=$data['plan']['object_order'];
+    demand(is_array($order) && array_is_list($order) && count($order)===count(array_unique($order)),'Invalid object order');
+    demand(!array_intersect($order,$excluded),'Excluded object in plan');
+    demand(!array_diff(array_keys($objects),array_merge($order,$excluded)) && !array_diff($order,array_keys($objects)),'Incomplete object plan');
+    demand(count($m['table_order'])===count($tables) && !array_diff(array_keys($tables),$m['table_order']),'Incomplete table plan');
+    $steps=[];
+    foreach ($m['table_order'] as $name) {
+        $steps[]=['id'=>'TABLE:'.$name,'sql'=>$tables[$name],'sha256'=>hash('sha256',$tables[$name])];
+    }
+    $seen=[];
+    foreach ($order as $key) {
+        $object=$objects[$key];
+        demand(!array_diff($object['object_dependencies'],$seen),'Unresolved object dependency');
+        demand(!array_diff($object['table_dependencies'],array_keys($tables)),'Unresolved table dependency');
+        demand(($m['object_states'][$key]['approved']??false)===true,'Object not approved');
+        demand(isset($data['context'][$key]),'Missing approved context');
+        $sql=renderObject($object,$data['plan']['identifiers']??[],$owner['user'],$owner['host']);
+        $steps[]=['id'=>$key,'sql'=>$sql,'sha256'=>hash('sha256',$sql),'context'=>$data['context'][$key]];
+        $seen[]=$key;
+    }
+    demand(($data['seed']['status']??null)==='approved','Seed not approved');
+    demand(($data['grants']['status']??null)==='approved','Privileges not approved');
+    return $steps;
 }
