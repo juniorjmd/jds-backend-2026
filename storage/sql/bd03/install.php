@@ -48,7 +48,7 @@ function main(array $argv): void {
 // Engine primitives for subsequent reviewed integration. Not invoked by this CLI.
 function installSteps(PDO $db,array $steps,$log): void {
     foreach ($steps as $step) {
-        demand(is_string($step['sql']) && hash('sha256',$step['sql'])===$step['sha256'],'Step integrity mismatch');
+        demand(is_string($step['sql']) && stepHash($step)===$step['sha256'],'Step integrity mismatch');
         journal($log,['event'=>'started','id'=>$step['id'],'sha256'=>$step['sha256']]);
         try {
             if (isset($step['context'])) applyCreationContext($db,$step['context']);
@@ -150,11 +150,12 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files)
         demand(($m['object_states'][$key]['approved']??false)===true,'Object not approved');
         demand(isset($data['context'][$key]),'Missing approved context');
         $sql=renderObject($object,$data['plan']['identifiers']??[],$owner['user'],$owner['host']);
-        $steps[]=['id'=>$key,'sql'=>$sql,'sha256'=>hash('sha256',$sql),'context'=>$data['context'][$key]];
+        $steps[]=['id'=>$key,'sql'=>$sql,'sha256'=>stepHash(['sql'=>$sql,'context'=>$data['context'][$key]]),'context'=>$data['context'][$key]];
         $seen[]=$key;
     }
     demand(($data['seed']['status']??null)==='approved','Seed not approved');
     demand(($data['grants']['status']??null)==='approved','Privileges not approved');
+    validatePrivilegeMatrix($data['grants'],$owner);
     return array_merge($steps,prepareSeed($data['seed'],$tables));
 }
 
@@ -200,10 +201,11 @@ function prepareSeed(array $seed,array $tables): array {
             demand(is_string($value)||is_int($value)||is_null($value),'Invalid seed scalar');
             demand(!in_array(strtolower($column),['clavedb','usuariodb','host'],true)||$value===null,'Connection secret forbidden');
         }
+        ksort($row);
         $fingerprint=hash('sha256',json_encode([$table,$row],JSON_THROW_ON_ERROR));
         demand(!isset($seen[$fingerprint]),'Duplicate seed row'); $seen[$fingerprint]=true;
         $sql='INSERT INTO `'.$table.'` (`'.implode('`,`',array_keys($row)).'`) VALUES ('.implode(',',array_fill(0,count($row),'?')).')';
-        $steps[]=['id'=>'SEED:'.$table.':'.count($steps),'sql'=>$sql,'params'=>array_values($row),'sha256'=>hash('sha256',$sql)];
+        $steps[]=['id'=>'SEED:'.$table.':'.count($steps),'sql'=>$sql,'params'=>array_values($row),'sha256'=>stepHash(['sql'=>$sql,'params'=>array_values($row)])];
     }
     return $steps;
 }
@@ -221,4 +223,24 @@ function inspectJournal(string $path): array {
         $states[$id]=$event;
     }
     return ['status'=>'RECOVERY_REVIEW_REQUIRED','steps'=>count($states),'incomplete'=>array_keys(array_filter($states,fn($v)=>$v['event']!=='completed')),'automatic_resume'=>false];
+}
+
+function stepHash(array $step): string {
+    if (!isset($step['params']) && !isset($step['context'])) return hash('sha256',$step['sql']);
+    return hash('sha256',json_encode([$step['sql'],$step['params']??null,$step['context']??null],JSON_THROW_ON_ERROR));
+}
+function validatePrivilegeMatrix(array $matrix,array $owner): void {
+    demand(($matrix['status']??null)==='approved','Privilege matrix not approved');
+    $allowed=['installer'=>['CREATE','ALTER','INDEX','REFERENCES','CREATE VIEW','SHOW VIEW','CREATE ROUTINE','ALTER ROUTINE','TRIGGER','SELECT','INSERT','EXECUTE'],'definer'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE','TRIGGER'],'runtime'=>['SELECT','INSERT','UPDATE','DELETE','EXECUTE']];
+    $identities=[];
+    foreach ($allowed as $role=>$privileges) {
+        $entry=$matrix['roles'][$role]??[];
+        $user=$entry['user']??'';
+        demand(is_string($user)&&preg_match('/^[A-Za-z0-9_]+$/D',$user)===1&&strtolower($user)!=='root','Invalid role identity');
+        demand(!in_array(strtolower($user),$identities,true),'Role identity reused');
+        $identities[]=strtolower($user);
+        demand(($entry['schema']??null)==='jds_carwash_ux' && ($entry['grant_option']??null)===false,'Invalid privilege scope');
+        demand(is_array($entry['privileges']??null)&&!array_diff($entry['privileges'],$privileges),'Forbidden privilege');
+        if ($role==='definer') demand($user===($owner['user']??null),'Owner mismatch');
+    }
 }
