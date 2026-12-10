@@ -29,6 +29,15 @@
     "resources": {
       "source": "pinned inventory permission_catalog",
       "grant": "explicit PO approval required"
+    },
+    "documents": {
+      "status": "unresolved",
+      "sources": [
+        "approved versioned technical catalog",
+        "PO approved product catalog"
+      ],
+      "filter_id": null,
+      "opening_document_id": null
     }
   },
   "administrator": {
@@ -43,7 +52,49 @@
     ],
     "secret": "generated locally, never committed",
     "sessions": "empty",
-    "mapping": "approved identification and coherent synthetic person identity required"
+    "mapping": "approved identification and coherent synthetic person identity required",
+    "employee_required_for_login": false,
+    "employee_required_for_login_status": "proposed; verify actual login and configuration consumers",
+    "operational_box_required": false,
+    "operational_box_required_status": "proposed; verify actual login and configuration consumers"
   },
-  "source": "COP-ORQ-ME-008-002 and COP-ORQ-ME-009-005; no invented IDs"
+  "source": "COP-ORQ-ME-008-002 and COP-ORQ-ME-009-005; no invented IDs",
+  "lifecycle": {
+    "installation": {
+      "requires": [
+        "approved structural closure",
+        "approved creation context and owner",
+        "technical identity and profile",
+        "independent approval"
+      ],
+      "operational_boxes_required": false,
+      "operational_employees_required": false,
+      "commercial_rows_required": false
+    },
+    "configuration": {
+      "requires": [
+        "authenticated administrator",
+        "approved configuration permissions"
+      ],
+      "commercial_operations_allowed": false
+    },
+    "commercial_activation": {
+      "requires": [
+        "approved document mapping",
+        "approved accounting mapping",
+        "valid assigned box and establishment where required",
+        "valid user employee relation where required",
+        "authorized action and scope"
+      ]
+    }
+  },
+  "evidence": {
+    "source": "COP-ORQ-ME-010-002; PO reported, not independently reproduced",
+    "document_catalog_rows": 0,
+    "boxes_reported_empty": true,
+    "employee_relation_for_qa_user": null,
+    "account_mapping_observed": false,
+    "operation_id_auto_increment": true,
+    "operation_document_fk_observed": false
+  }
 }
