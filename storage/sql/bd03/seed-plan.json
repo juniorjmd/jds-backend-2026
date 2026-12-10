@@ -178,5 +178,33 @@
     "account_mapping_observed": false,
     "operation_id_auto_increment": true,
     "operation_document_fk_observed": false
+  },
+  "cop_012_002": {
+    "source_sha256": "b95c15fcd03451c0d7c0126f01ac8e441925943ba75b5f72706fdc7865b8f210",
+    "manifest_sha256": "d619909bc30e74212dd6198bae7f46eeba9aa8a1eb16969ec37b97b1c1f4ec11",
+    "packages": {
+      "technical": {
+        "sha256": "2dc157bf3b7c13dc3723ea695484f627c4801ad4a601d7e02ee23f64175722cc",
+        "rows": 39,
+        "parameters": 2
+      },
+      "traditional": {
+        "sha256": "e2ab48505124fe2d5c94fab6bd1e43f458a3e049d74c644bf8af48587616fb1d",
+        "rows": 2771
+      },
+      "homologation": {
+        "sha256": "daedd78f069eac2ce0f55d6e5043ee606933ec084702b7e8a26614474e64f689",
+        "pending": 8313
+      },
+      "qa": {
+        "sha256": "0b6d82d476e41448bde3a55c23632b7f1b995d24dd4a8103e97a5ae85ef95e7a",
+        "included": 291,
+        "retained": 2277,
+        "projections": 280
+      }
+    },
+    "status": "reported_private_not_independently_verified",
+    "qa_import_allowed": false,
+    "mappings_approved": false
   }
 }
