@@ -50,7 +50,9 @@ function installSteps(PDO $db,array $steps,$log): void {
         demand(is_string($step['sql']) && hash('sha256',$step['sql'])===$step['sha256'],'Step integrity mismatch');
         journal($log,['event'=>'started','id'=>$step['id'],'sha256'=>$step['sha256']]);
         try {
-            $db->exec($step['sql']);
+            if (isset($step['context'])) applyCreationContext($db,$step['context']);
+            if (isset($step['params'])) { $stmt=$db->prepare($step['sql']); $stmt->execute($step['params']); }
+            else $db->exec($step['sql']);
             journal($log,['event'=>'completed','id'=>$step['id'],'sha256'=>$step['sha256']]);
         } catch (Throwable $e) {
             journal($log,['event'=>'failed','id'=>$step['id'],'sha256'=>$step['sha256']]);
@@ -152,7 +154,7 @@ function prepareInstallation(array $m,array $tables,array $objects,array $files)
     }
     demand(($data['seed']['status']??null)==='approved','Seed not approved');
     demand(($data['grants']['status']??null)==='approved','Privileges not approved');
-    return $steps;
+    return array_merge($steps,prepareSeed($data['seed'],$tables));
 }
 
 function promoteManifest(array $m,array $objects,array $approval,array $files): array {
@@ -180,4 +182,27 @@ function promoteManifest(array $m,array $objects,array $approval,array $files): 
 if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
     try { main($argv); }
     catch (Throwable $e) { fwrite(STDERR,"BD-03: ".$e->getMessage().PHP_EOL); exit(4); }
+}
+
+/** Compile approved technical rows to parameterized statements; never execute here. */
+function prepareSeed(array $seed,array $tables): array {
+    $allowed=['estado_registro','recurso_tipo','recurso','recurso_direcciones','mst_per_clientes_tipos_id','tipos_de_documentos','sucursales','mst_per_clientes','documentos_clientes','usuarios','perfiles','perfil_usuario','perfil_recurso','inv_stock_init_lock'];
+    demand(($seed['status']??null)==='approved' && isset($seed['rows']) && is_array($seed['rows']),'Invalid seed');
+    $steps=[]; $seen=[];
+    foreach ($seed['rows'] as $entry) {
+        $table=$entry['table']??'';
+        demand(in_array($table,$allowed,true) && isset($tables[$table]),'Forbidden seed table');
+        $row=$entry['values']??null;
+        demand(is_array($row) && $row!==[] && !array_is_list($row),'Invalid seed row');
+        foreach ($row as $column=>$value) {
+            demand(preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D',$column)===1 && preg_match('/^\\s*`'.preg_quote($column,'/').'`\\s+/mi',$tables[$table])===1,'Unknown seed column');
+            demand(is_string($value)||is_int($value)||is_null($value),'Invalid seed scalar');
+            demand(!in_array(strtolower($column),['clavedb','usuariodb','host'],true)||$value===null,'Connection secret forbidden');
+        }
+        $fingerprint=hash('sha256',json_encode([$table,$row],JSON_THROW_ON_ERROR));
+        demand(!isset($seen[$fingerprint]),'Duplicate seed row'); $seen[$fingerprint]=true;
+        $sql='INSERT INTO `'.$table.'` (`'.implode('`,`',array_keys($row)).'`) VALUES ('.implode(',',array_fill(0,count($row),'?')).')';
+        $steps[]=['id'=>'SEED:'.$table.':'.count($steps),'sql'=>$sql,'params'=>array_values($row),'sha256'=>hash('sha256',$sql)];
+    }
+    return $steps;
 }
