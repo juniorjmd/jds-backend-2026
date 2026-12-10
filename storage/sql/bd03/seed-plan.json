@@ -42,12 +42,74 @@
     "recovery": {
       "reference": "jds-docs-2026/02-base-de-datos/catalogos/inventario_respaldos.md",
       "blob": "9c5c16ad0ee6ff3a087f5a13abb79b2843972a52",
-      "status": "private mixed backups not inspected",
+      "status": "recovered_private_pending_transformation",
       "allowed_tables_candidates": [
         "mst_per_clientes_tipos_id",
         "tipos_de_documentos"
       ],
-      "rule": "Only PO-approved technical rows and columns, no commercial or personal data, no restoration, no inferred IDs"
+      "rule": "Only PO-approved technical rows and columns, no commercial or personal data, no restoration, no inferred IDs",
+      "source_sha256": "b95c15fcd03451c0d7c0126f01ac8e441925943ba75b5f72706fdc7865b8f210",
+      "artifact_sha256": "a5bf98f2cade1dff0cc12f70ed836816fc84c2bf038abfd3ae452b816ee52216",
+      "counts": {
+        "mst_per_clientes_tipos_id": 14,
+        "tipos_de_documentos": 25,
+        "cnt_clase": 9,
+        "cnt_grupos": 52,
+        "cnt_cuenta": 333,
+        "cnt_cuentas": 2377
+      },
+      "source_message": "COP-ORQ-ME-011-001",
+      "publish_rows": false,
+      "contract": {
+        "version": 1,
+        "encoding": "UTF-8 JSON",
+        "packages": [
+          "technical",
+          "traditional",
+          "homologation",
+          "qa"
+        ],
+        "metadata": [
+          "source_sha256",
+          "artifact_sha256",
+          "schema_reference",
+          "row_counts",
+          "validation_results"
+        ],
+        "technical": {
+          "tables": [
+            "mst_per_clientes_tipos_id",
+            "tipos_de_documentos"
+          ],
+          "preserve_ids": true,
+          "require_current_ddl_compatibility": true,
+          "require_explicit_parameter_mapping": true
+        },
+        "traditional": {
+          "tables": [
+            "cnt_clase",
+            "cnt_grupos",
+            "cnt_cuenta",
+            "cnt_cuentas"
+          ],
+          "preserve_keys": true,
+          "codes_as_strings": true,
+          "duplicate_codes": "report_not_merge"
+        },
+        "homologation": {
+          "status": "pending_professional_review",
+          "allow_ambiguous_mapping": false
+        },
+        "qa": {
+          "status": "counts_only",
+          "exclude": [
+            "credentials",
+            "sessions",
+            "personal_data"
+          ],
+          "separate_from_seed": true
+        }
+      }
     },
     "inventory_permissions": {
       "source": "storage/sql/2026-12-04_inventario_integridad_schema.sql",
