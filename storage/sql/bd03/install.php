@@ -62,7 +62,7 @@ function verifyApproval(string $payload,string $signature,string $trustedPublicK
     return $a;
 }
 function renderObject(array $object,array $approved,string $owner,string $host): string {
-    demand(preg_match('/^[A-Za-z0-9_]+$/D',$owner)===1 && in_array($host,['localhost','127.0.0.1'],true),'Invalid dedicated owner identity');
+    demand(preg_match('/^[A-Za-z0-9_]+$/D',$owner)===1 && strtolower($owner)!=='root' && in_array($host,['localhost','127.0.0.1'],true),'Invalid dedicated owner identity');
     $sql=$object['template'];
     demand(substr_count($sql,'{{TENANT_DEFINER}}')===1,'Invalid owner marker');
     $sql=str_replace('{{TENANT_DEFINER}}',"`".$owner."`@`".$host."`",$sql);
