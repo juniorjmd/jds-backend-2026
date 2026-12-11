@@ -132,6 +132,11 @@ function releaseTargetLock($handle): void {
     if (is_resource($handle)) { flock($handle,LOCK_UN); fclose($handle); }
 }
 function main(array $argv): void {
+    if (($argv[1] ?? null) === '--inspect-journal') {
+        demand(in_array(count($argv), [6, 7], true), 'Expected journal path, manifest SHA-256, candidate SHA-256, run ID and optional journal SHA-256');
+        emitStatus(inspectJournal($argv[2], $argv[3], $argv[4], $argv[5], $argv[6] ?? null));
+        return;
+    }
     demand(in_array(count($argv),[4,5],true),'Expected manifest directory, SHA256, approval bundle and optional --execute');
     demand(count($argv)===4 || $argv[4]==='--execute','Unknown execution mode');
     $dir=$argv[1]; $raw=file_get_contents($dir.'/manifest.json');
@@ -192,6 +197,9 @@ function main(array $argv): void {
         }
         demand(($preinstall['dba_creation']['actor'] ?? null) === $dbaActor, 'Preinstall approval does not cover the DBA actor');
     }
+    $routineVerifier = $approval['routine_verifier'] ?? [];
+    validateRoutineVerifier($routineVerifier, $identities, $dbaActor);
+    verifyRoutineInventory($preinstall, $routineVerifier, $target, [], $owner);
     if (count($argv) === 4) {
         emitStatus(['status' => 'VERIFIED_OFFLINE', 'target' => $target, 'steps' => count($prepared)]);
         return;
@@ -222,27 +230,39 @@ function main(array $argv): void {
         demand(is_resource($handle), 'Unable to reserve a new execution journal');
         try {
             $deadline = min($approval['expires_at'], time() + 600);
-            $journalOrigin = hash('sha256', $manifestHash.'|'.$candidateHash.'|'.$runId.'|'.$preinstall['nonce']);
-            installSteps($db, $partitions['installer'], $handle, $journalOrigin);
+            $execution = Bd03Journal::start($handle, $runId, $manifestHash, $candidateHash, $target, $files['evidence'], $partitions);
+            emitStatus(['status' => 'INSTALLER_STARTED', 'execution_id' => $runId, 'journal_sha256' => $execution->digest()]);
+            installSteps($db, $partitions['installer'], $handle, $execution);
             if ($partitions['dba'] !== []) {
-                $checkpoint = phaseCheckpoint($runId, $journalPath, 'INSTALLER_COMPLETE');
+                $checkpoint = $execution->checkpoint('INSTALLER_COMPLETE');
                 emitStatus(['status' => 'AWAITING_DBA', 'execution' => $checkpoint, 'actor' => $dbaActor, 'steps' => $partitions['dba']]);
                 [$receipt, $signature] = awaitPhaseEvidence($evidenceRoot, $runId.'.dba', $deadline);
                 $dba = verifyIndependentEvidence($receipt, $signature, $evidenceKey, $manifestHash, $candidateHash, $target, $identities, 'BD03_QA_DBA_COMPLETED', $checkpoint);
                 verifyDbaCompletion($dba, $dbaActor, $partitions['dba'], $owner);
                 verifyCurrentCheckpoint($journalPath, $checkpoint);
                 consumeEvidenceNonce($dba['nonce'], $target);
-                journal($handle, ['event' => 'DBA_COMPLETED', 'prev' => $checkpoint['journal_sha256'], 'receipt_sha256' => hash('sha256', $receipt)]);
+                $execution->recordReceipt($handle, 'DBA_COMPLETED', $checkpoint, $receipt);
             }
-            $checkpoint = phaseCheckpoint($runId, $journalPath, 'CREATION_COMPLETE');
+            $checkpoint = $execution->checkpoint('CREATION_COMPLETE');
             emitStatus(['status' => 'AWAITING_POSTFLIGHT', 'execution' => $checkpoint]);
             [$receipt, $signature] = awaitPhaseEvidence($evidenceRoot, $runId.'.postflight', $deadline);
             $verified = verifyIndependentEvidence($receipt, $signature, $evidenceKey, $manifestHash, $candidateHash, $target, $identities, 'BD03_QA_POSTFLIGHT', $checkpoint);
             verifyCurrentCheckpoint($journalPath, $checkpoint);
             consumeEvidenceNonce($verified['nonce'], $target);
-            postflight($db, $target, $m['expected_counts'] ?? [], $objects, $excluded, $installer, $owner, $runtime, $required, $matrix, $prepared, $seed, $m['missing_templates'] ?? [], $verified);
-            journal($handle, ['event' => 'POSTFLIGHT_VERIFIED', 'prev' => $checkpoint['journal_sha256'], 'receipt_sha256' => hash('sha256', $receipt)]);
+            postflight($db, $target, $m['expected_counts'] ?? [], $objects, $excluded, $installer, $owner, $runtime, $required, $matrix, $prepared, $seed, $m['missing_templates'] ?? [], $verified, $routineVerifier);
+            verifyCurrentCheckpoint($journalPath, $checkpoint);
+            $execution->recordReceipt($handle, 'POSTFLIGHT_VERIFIED', $checkpoint, $receipt);
+            $inspection = inspectJournal($journalPath, $manifestHash, $candidateHash, $runId, $execution->digest());
+            demand($inspection['status'] === 'POSTFLIGHT_VERIFIED', 'Incomplete execution journal');
         } catch (Throwable $error) {
+            if (isset($execution)) {
+                try {
+                    verifyCurrentCheckpoint($journalPath, ['journal_sha256' => $execution->digest()]);
+                    $execution->recordFailure($handle);
+                } catch (Throwable) {
+                    // Preserve a truncated or incomplete prefix for manual inspection.
+                }
+            }
             $message = $error instanceof PDOException ? 'Database verification failed; isolate target' : $error->getMessage();
             throw new RuntimeException('RECOVERY_REQUIRED: '.$message, 0, $error);
         } finally {
@@ -251,18 +271,15 @@ function main(array $argv): void {
     } finally {
         releaseTargetLock($lock);
     }
-    emitStatus(['status' => 'INSTALLED', 'target' => $target, 'steps' => count($prepared)]);
+    emitStatus([
+        'status' => 'INSTALLED', 'target' => $target, 'steps' => count($prepared),
+        'execution_id' => $runId, 'journal_sha256' => $inspection['journal_sha256'],
+    ]);
 }
 
 function emitStatus(array $status): void {
     fwrite(STDOUT, json_encode($status, JSON_THROW_ON_ERROR).PHP_EOL);
     fflush(STDOUT);
-}
-
-function phaseCheckpoint(string $runId, string $journalPath, string $stage): array {
-    $hash = hash_file('sha256', $journalPath);
-    demand(is_string($hash), 'Execution journal cannot be hashed');
-    return ['id' => $runId, 'journal_sha256' => $hash, 'stage' => $stage, 'checkpoint_at' => time()];
 }
 
 function verifyCurrentCheckpoint(string $journalPath, array $checkpoint): void {
@@ -291,50 +308,52 @@ function verifyDbaCompletion(array $evidence, array $actor, array $steps, array 
     demand(($completion['completed'] ?? null) === true && ($completion['actor'] ?? null) === $actor, 'DBA execution actor or completion is not attested');
 }
 
-function installSteps(PDO $db,array $steps,$log,string $manifest): void {
-    demand(preg_match('/^[a-f0-9]{64}$/D',$manifest)===1,'Invalid manifest');
-    demand(ftell($log)===0 && fstat($log)['size']===0,'Existing journal requires recovery review');
-    $prev=$manifest;
+function installSteps(PDO $db, array $steps, $handle, Bd03Journal $execution): void {
     foreach ($steps as $step) {
-        demand(is_string($step['sql']) && stepHash($step)===$step['sha256'],'Step integrity mismatch');
-        $prev=appendChainEvent($log,$manifest,$prev,$step,'started');
-        try {
-            if (isset($step['context'])) applyCreationContext($db,$step['context']);
-            if (isset($step['params'])) { $stmt=$db->prepare($step['sql']); $stmt->execute($step['params']); }
-            else $db->exec($step['sql']);
-            $prev=appendChainEvent($log,$manifest,$prev,$step,'completed');
-        } catch (Throwable $e) {
-            $prev=appendChainEvent($log,$manifest,$prev,$step,'failed');
-            throw new RuntimeException('RECOVERY_REQUIRED: isolate target; no automatic rollback or resume');
+        demand(is_string($step['sql']) && stepHash($step) === $step['sha256'], 'Step integrity mismatch');
+        $execution->recordStep($handle, 'STEP_STARTED', $step);
+        if (isset($step['context'])) applyCreationContext($db, $step['context']);
+        if (isset($step['params'])) {
+            $statement = $db->prepare($step['sql']);
+            $statement->execute($step['params']);
+        } else {
+            $db->exec($step['sql']);
         }
+        $execution->recordStep($handle, 'STEP_COMPLETED', $step);
     }
-    fflush($log);
-    rewind($log);
-    $events=[];
-    while (($line=fgets($log))!==false) $events[]=json_decode($line,true,512,JSON_THROW_ON_ERROR);
-    verifyJournalChain($events,$manifest,$steps);
-    fseek($log,0,SEEK_END);
+    $execution->append($handle, 'INSTALLER_COMPLETED');
 }
 function inspectTarget(PDO $db,array $target): array {
     $identity=$db->query('SELECT DATABASE() AS db, @@port AS port, VERSION() AS version')->fetch(PDO::FETCH_ASSOC);
     demand($identity['db']===$target['database'] && (int)$identity['port']===$target['port'] && $identity['version']===expectedMariaDbVersion($target),'MariaDB server identity mismatch');
     $counts=[];
-    foreach (['tables'=>"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",'views'=>"SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE()", 'routines'=>"SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()", 'triggers'=>"SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()"] as $key=>$sql) {
+    foreach (['tables'=>"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'",'views'=>"SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE()", 'triggers'=>"SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()"] as $key=>$sql) {
         $counts[$key]=(int)$db->query($sql)->fetchColumn();
     }
     return $counts;
 }
-function preflight(PDO $db,array $target): void { demand(array_sum(inspectTarget($db,$target))===0,'RECOVERY_REQUIRED: target not empty'); }
-function postflight(PDO $db,array $target,array $expected,array $objects,array $excluded,array $installer,array $owner,array $runtime,array $required,array $matrix,array $prepared,array $seed,array $allowedMissing=[],array $evidence=[]): void {
+function preflight(PDO $db, array $target): void {
+    demand(array_sum(inspectTarget($db, $target)) === 0, 'RECOVERY_REQUIRED: target not empty');
+    // Supplement the signed empty inventory with the routines this account can see now.
+    $visible = $db->query('SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()')->fetchColumn();
+    demand($visible !== false && (int) $visible === 0, 'RECOVERY_REQUIRED: routine visible in preflight');
+}
+function postflight(PDO $db,array $target,array $expected,array $objects,array $excluded,array $installer,array $owner,array $runtime,array $required,array $matrix,array $prepared,array $seed,array $allowedMissing,array $evidence,array $routineVerifier): void {
     $installed=postflightObjectKeys($objects,$excluded,$allowedMissing);
     $expected=postflightExpectedCounts($expected,$excluded);
     validatePostflightInputs($expected,$installed,$target,$installer,$owner,$runtime);
-    demand(inspectTarget($db,$target)===$expected,'Postflight count mismatch; isolate target');
+    $definitions = preparedDefinitions($prepared, $excluded);
+    $routines = array_filter($definitions, static fn(array $definition): bool => isRoutineKey($definition['id']));
+    verifyRoutineInventory($evidence, $routineVerifier, $target, $routines, $owner);
+    $counts = inspectTarget($db, $target) + ['routines' => count($routines)];
+    ksort($counts);
+    ksort($expected);
+    demand($counts === $expected, 'Postflight count mismatch; isolate target');
     demand((int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE<>'InnoDB'")->fetchColumn()===0,'Non-InnoDB table');
     validateIdentitySeparation($installer,$owner,$runtime);
-    $definitions=preparedDefinitions($prepared,$excluded);
-    verifyTableInventory($db,$target,$definitions);
-    verifyObjectInventory($db,$target,$installed,$owner,$definitions);
+    verifyTableInventory($db, $target, $definitions);
+    $visibleObjects = array_values(array_filter($installed, static fn(string $id): bool => !isRoutineKey($id)));
+    verifyObjectInventory($db, $target, $visibleObjects, $owner, $definitions);
     verifyTechnicalTables($db,$target,['estado_registro','perfiles','perfil_usuario','perfil_recurso']);
     verifySeedState($db,$target,$seed);
     verifyRelationships($db,$target,$seed);
@@ -403,8 +422,6 @@ function verifyObjectInventory(PDO $db, array $target, array $expected, array $d
     $actual = [];
     foreach ([
         'VIEW' => "SELECT TABLE_NAME AS object_name, DEFINER, SECURITY_TYPE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?",
-        'PROCEDURE' => "SELECT ROUTINE_NAME AS object_name, DEFINER, SECURITY_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='PROCEDURE'",
-        'FUNCTION' => "SELECT ROUTINE_NAME AS object_name, DEFINER, SECURITY_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? AND ROUTINE_TYPE='FUNCTION'",
         'TRIGGER' => "SELECT TRIGGER_NAME AS object_name, DEFINER, 'DEFINER' AS SECURITY_TYPE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?",
     ] as $type => $sql) {
         $statement = $db->prepare($sql);
@@ -420,6 +437,47 @@ function verifyObjectInventory(PDO $db, array $target, array $expected, array $d
     sort($actual);
     sort($expected);
     demand($actual === $expected, 'Postflight object inventory mismatch');
+}
+
+function isRoutineKey(string $key): bool {
+    return str_starts_with($key, 'PROCEDURE:') || str_starts_with($key, 'FUNCTION:');
+}
+
+function validateRoutineVerifier(array $verifier, array $identities, array $dbaActor): void {
+    validateIdentity($verifier, 'verifier');
+    demand(count($verifier) === 3, 'Unexpected routine verifier identity fields');
+    foreach ($identities as $identity) {
+        demand(strcasecmp($verifier['user'], $identity['user']) !== 0, 'Routine verifier must be independent of application identities');
+    }
+    if ($dbaActor !== []) {
+        demand(strcasecmp($verifier['user'], $dbaActor['user']) !== 0, 'Routine verifier must be independent of DBA creation');
+    }
+}
+
+/** Use the signed independent inventory because installer visibility is not authoritative. */
+function verifyRoutineInventory(array $evidence, array $verifier, array $target, array $routines, array $owner): void {
+    $observed = $evidence['routine_inventory'] ?? [];
+    demand(is_array($observed) && ($observed['complete'] ?? null) === true, 'Complete independent routine inventory required');
+    $actor = $observed['verifier'] ?? null;
+    demand(is_array($actor) && count($actor) === 3 && ($actor['role'] ?? null) === $verifier['role']
+        && ($actor['user'] ?? null) === $verifier['user'] && ($actor['host'] ?? null) === $verifier['host'], 'Unexpected routine verifier');
+    demand(($observed['schema'] ?? null) === $target['database'], 'Routine inventory schema mismatch');
+    demand(($observed['schema_privileges'] ?? null) === ['SHOW CREATE ROUTINE']
+        && ($observed['global_privileges'] ?? null) === [] && ($observed['inherited_roles'] ?? null) === []
+        && ($observed['other_schemas'] ?? null) === [] && ($observed['grant_option'] ?? null) === false, 'Routine verifier scope was not established');
+    $entries = $observed['entries'] ?? null;
+    demand(is_array($entries) && count($entries) === count($routines) && !array_diff_key($routines, $entries), 'Routine inventory coverage mismatch');
+    foreach ($routines as $id => $definition) {
+        $entry = $entries[$id];
+        demand(is_array($entry) && ($entry['definition_sha256'] ?? null) === hash('sha256', $definition['sql']), 'Routine definition mismatch: '.$id);
+        demand(($entry['definer'] ?? null) === $owner['user'].'@'.$owner['host']
+            && ($entry['security_mode'] ?? null) === $definition['security_mode'], 'Routine execution metadata mismatch: '.$id);
+        $context = $entry['creation_context'] ?? null;
+        demand(is_array($context) && count($context) === 4, 'Incomplete routine creation context: '.$id);
+        foreach (['sql_mode', 'database_collation', 'character_set_client', 'collation_connection'] as $field) {
+            demand(is_string($context[$field] ?? null) && $context[$field] === $definition['context'][$field], 'Routine creation context mismatch: '.$id);
+        }
+    }
 }
 
 function preparedDefinitions(array $prepared, array $excluded): array {
@@ -825,11 +883,6 @@ function promoteManifest(array $m,array $objects,array $approval,array $files): 
     $m['status']='APPROVED_FOR_INSTALLATION';
     return $m;
 }
-if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
-    try { main($argv); }
-    catch (Throwable $e) { fwrite(STDERR,"BD-03: ".$e->getMessage().PHP_EOL); exit(4); }
-}
-
 /** Compile approved technical rows to parameterized statements; never execute here. */
 function prepareSeed(array $seed,array $tables): array {
     $allowed=['estado_registro','recurso_tipo','recurso','recurso_direcciones','mst_per_clientes_tipos_id','tipos_de_documentos','sucursales','mst_per_clientes','documentos_clientes','usuarios','perfiles','perfil_usuario','perfil_recurso','inv_stock_init_lock'];
@@ -891,14 +944,6 @@ function validateTechnicalAdminRelations(array $rows, array $admin, array $table
     demand($assignments === [$admin['profile_id']], 'Technical user must have exactly one approved profile');
 }
 
-/** Recovery inspection is read-only; an interrupted run is never resumed automatically. */
-function inspectJournal(string $path,string $manifest,array $steps): array {
-    $lines=file($path,FILE_IGNORE_NEW_LINES);
-    demand(is_array($lines),'Journal unavailable');
-    $events=array_map(static fn(string $line): array=>json_decode($line,true,512,JSON_THROW_ON_ERROR),$lines);
-    return verifyJournalChain($events,$manifest,$steps);
-}
-
 function stepHash(array $step): string {
     if (!isset($step['params']) && !isset($step['context'])) return hash('sha256', $step['sql']);
     return hash('sha256', json_encode([$step['id'] ?? null, $step['sql'], $step['params'] ?? null, $step['context'] ?? null, $step['phase'] ?? null, $step['security_mode'] ?? null], JSON_THROW_ON_ERROR));
@@ -932,26 +977,186 @@ function validatePrivilegeMatrix(array $matrix,array $owner,array $target,array 
     }
 }
 
-function verifyJournalChain(array $events, string $manifest, array $steps): array {
-    if (!preg_match('/^[a-f0-9]{64}$/D',$manifest)) throw new RuntimeException('Invalid manifest');
-    $prev=$manifest; $index=0; $started=false; $failed=false;
-    foreach ($events as $event) {
-        if ($failed || !isset($steps[$index]) || ($event['manifest']??null)!==$manifest || ($event['prev']??null)!==$prev || ($event['id']??null)!==$steps[$index]['id'] || ($event['step_hash']??null)!==$steps[$index]['sha256']) throw new RuntimeException('Journal binding mismatch');
-        $hash=$event['hash']??''; unset($event['hash']);
-        if (!hash_equals(hash('sha256',json_encode($event,JSON_THROW_ON_ERROR)), $hash)) throw new RuntimeException('Journal hash mismatch');
-        $state=$event['event']??null;
-        if (!$started && $state==='started') $started=true;
-        elseif ($started && $state==='completed') {$started=false; ++$index;}
-        elseif ($started && $state==='failed') $failed=true;
-        else throw new RuntimeException('Invalid transition');
-        $prev=$hash;
-    }
-    return ['completed'=>$index,'incomplete'=>$started||$index<count($steps),'automatic_resume'=>false];
+function validDigest(mixed $value): bool {
+    return is_string($value) && preg_match('/^[a-f0-9]{64}$/D', $value) === 1;
 }
 
-function appendChainEvent($log,string $manifest,string $prev,array $step,string $state): string {
-    $event=['manifest'=>$manifest,'prev'=>$prev,'id'=>$step['id'],'step_hash'=>$step['sha256'],'event'=>$state];
-    $event['hash']=hash('sha256',json_encode($event,JSON_THROW_ON_ERROR));
-    journal($log,$event);
-    return $event['hash'];
+/** Writer and recovery reader share the same versioned state machine. */
+final class Bd03Journal {
+    private const GENESIS = '0000000000000000000000000000000000000000000000000000000000000000';
+
+    private string $previous = self::GENESIS;
+    private string $phase = 'EMPTY';
+    private array $run = [];
+    private int $completed = 0;
+    private bool $stepStarted = false;
+    private ?string $failedPhase = null;
+    private bool $writable = true;
+    private int $length = 0;
+    private HashContext $bytes;
+
+    private function __construct() {
+        $this->bytes = hash_init('sha256');
+    }
+
+    public static function start($handle, string $run, string $manifest, string $candidate, array $target, string $preinstallPayload, array $partitions): self {
+        demand(ftell($handle) === 0 && fstat($handle)['size'] === 0, 'Existing journal requires manual recovery');
+        $journal = new self();
+        $stepMetadata = static fn(array $step): array => ['id' => $step['id'], 'sha256' => $step['sha256']];
+        $journal->append($handle, 'RUN_STARTED', [
+            'version' => 1, 'run_id' => $run, 'manifest_sha256' => $manifest, 'candidate_sha256' => $candidate,
+            'target' => $target, 'preinstall_sha256' => hash('sha256', $preinstallPayload),
+            'installer' => array_map($stepMetadata, $partitions['installer']),
+            'dba' => array_map($stepMetadata, $partitions['dba']),
+        ]);
+        return $journal;
+    }
+
+    public function append($handle, string $event, array $data = []): void {
+        demand($this->writable && ftell($handle) === $this->length && fstat($handle)['size'] === $this->length, 'Journal write interrupted; manual inspection required');
+        $record = ['event' => $event, 'prev' => $this->previous, 'data' => $data];
+        $record['hash'] = hash('sha256', json_encode($record, JSON_THROW_ON_ERROR));
+        $line = json_encode($record, JSON_THROW_ON_ERROR)."\n";
+        $this->accept($record, $line);
+        $this->writable = false;
+        demand(fwrite($handle, $line) === strlen($line) && fflush($handle), 'Execution journal write failed');
+        if (function_exists('fsync')) demand(fsync($handle), 'Execution journal sync failed');
+        $this->writable = true;
+    }
+
+    public function recordStep($handle, string $event, array $step): void {
+        $this->append($handle, $event, ['id' => $step['id'], 'sha256' => $step['sha256']]);
+    }
+
+    public function recordReceipt($handle, string $event, array $checkpoint, string $payload): void {
+        $stage = match ($event) {
+            'DBA_COMPLETED' => 'INSTALLER_COMPLETE',
+            'POSTFLIGHT_VERIFIED' => 'CREATION_COMPLETE',
+            default => throw new RuntimeException('Unexpected receipt event'),
+        };
+        demand(($checkpoint['id'] ?? null) === $this->run['run_id'] && ($checkpoint['stage'] ?? null) === $stage, 'Receipt checkpoint phase or run mismatch');
+        $this->append($handle, $event, ['checkpoint_sha256' => $checkpoint['journal_sha256'], 'receipt_sha256' => hash('sha256', $payload)]);
+    }
+
+    public function recordFailure($handle): void {
+        if (in_array($this->phase, ['INSTALLER', 'DBA', 'POSTFLIGHT'], true)) {
+            $this->append($handle, 'RUN_FAILED', ['phase' => $this->phase]);
+        }
+    }
+
+    public function checkpoint(string $stage): array {
+        $phase = match ($stage) {
+            'INSTALLER_COMPLETE' => 'DBA',
+            'CREATION_COMPLETE' => 'POSTFLIGHT',
+            default => throw new RuntimeException('Unexpected checkpoint stage'),
+        };
+        demand($this->phase === $phase, 'Checkpoint phase out of order');
+        return ['id' => $this->run['run_id'], 'journal_sha256' => $this->digest(), 'stage' => $stage, 'checkpoint_at' => time()];
+    }
+
+    public function digest(): string {
+        return hash_final(hash_copy($this->bytes));
+    }
+
+    public static function inspect($handle, string $manifest, string $candidate, string $runId, ?string $expectedDigest): array {
+        $journal = new self();
+        while (($line = fgets($handle)) !== false) {
+            demand(str_ends_with($line, "\n"), 'Truncated journal record; manual recovery required');
+            $record = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+            demand(is_array($record) && json_encode($record, JSON_THROW_ON_ERROR)."\n" === $line, 'Noncanonical journal record');
+            $journal->accept($record, $line);
+        }
+        demand(feof($handle) && $journal->phase !== 'EMPTY', 'Unreadable or empty execution journal');
+        $run = $journal->run;
+        demand($run['manifest_sha256'] === $manifest && $run['candidate_sha256'] === $candidate && $run['run_id'] === $runId, 'Execution journal belongs to another run or artifact');
+        $digest = $journal->digest();
+        demand($expectedDigest === null || (validDigest($expectedDigest) && hash_equals($expectedDigest, $digest)), 'Execution journal digest mismatch');
+        $verified = $journal->phase === 'POSTFLIGHT_VERIFIED';
+        return [
+            'status' => $journal->phase, 'completed' => $journal->completed, 'step_interrupted' => $journal->stepStarted,
+            'incomplete' => !$verified, 'failed_phase' => $journal->failedPhase, 'recovery_required' => !$verified, 'automatic_resume' => false,
+            'journal_sha256' => $digest, 'supplied_digest_matched' => $expectedDigest !== null,
+        ];
+    }
+
+    private function accept(array $record, string $line): void {
+        demand(array_keys($record) === ['event', 'prev', 'data', 'hash'] && is_string($record['event']) && is_array($record['data']), 'Malformed journal record');
+        demand($record['prev'] === $this->previous && validDigest($record['hash']), 'Journal chain binding mismatch');
+        $hash = $record['hash'];
+        unset($record['hash']);
+        demand(hash_equals(hash('sha256', json_encode($record, JSON_THROW_ON_ERROR)), $hash), 'Journal record hash mismatch');
+        $this->transition($record['event'], $record['data']);
+        $this->previous = $hash;
+        hash_update($this->bytes, $line);
+        $this->length += strlen($line);
+    }
+
+    private function transition(string $event, array $data): void {
+        if ($event === 'RUN_STARTED') {
+            demand($this->phase === 'EMPTY', 'Duplicate journal header');
+            $this->validateHeader($data);
+            $this->run = $data;
+            $this->phase = 'INSTALLER';
+            return;
+        }
+        if ($event === 'STEP_STARTED' || $event === 'STEP_COMPLETED') {
+            $expected = $this->run['installer'][$this->completed] ?? null;
+            demand($this->phase === 'INSTALLER' && $data === $expected && $this->stepStarted === ($event === 'STEP_COMPLETED'), 'Installer step out of order');
+            $this->stepStarted = $event === 'STEP_STARTED';
+            if (!$this->stepStarted) ++$this->completed;
+            return;
+        }
+        if ($event === 'INSTALLER_COMPLETED') {
+            demand($this->phase === 'INSTALLER' && $data === [] && !$this->stepStarted && $this->completed === count($this->run['installer']), 'Incomplete or duplicate installer phase');
+            $this->phase = $this->run['dba'] === [] ? 'POSTFLIGHT' : 'DBA';
+            return;
+        }
+        if ($event === 'RUN_FAILED') {
+            demand(in_array($this->phase, ['INSTALLER', 'DBA', 'POSTFLIGHT'], true) && $data === ['phase' => $this->phase], 'Failure event out of order');
+            $this->failedPhase = $this->phase;
+            $this->phase = 'FAILED';
+            return;
+        }
+        $next = match ([$this->phase, $event]) {
+            ['DBA', 'DBA_COMPLETED'] => 'POSTFLIGHT',
+            ['POSTFLIGHT', 'POSTFLIGHT_VERIFIED'] => 'POSTFLIGHT_VERIFIED',
+            default => throw new RuntimeException('Journal phase event out of order'),
+        };
+        demand(array_keys($data) === ['checkpoint_sha256', 'receipt_sha256'] && $data['checkpoint_sha256'] === $this->digest() && validDigest($data['receipt_sha256']), 'Invalid phase receipt binding');
+        $this->phase = $next;
+    }
+
+    private function validateHeader(array $data): void {
+        demand(array_keys($data) === ['version', 'run_id', 'manifest_sha256', 'candidate_sha256', 'target', 'preinstall_sha256', 'installer', 'dba'] && $data['version'] === 1, 'Unsupported journal header');
+        foreach (['run_id', 'manifest_sha256', 'candidate_sha256', 'preinstall_sha256'] as $key) {
+            demand(validDigest($data[$key]), 'Invalid journal execution binding');
+        }
+        demand(is_array($data['target']) && validateTarget($data['target']) === $data['target'], 'Invalid journal target');
+        $seen = [];
+        foreach (['installer', 'dba'] as $key) {
+            demand(is_array($data[$key]) && array_is_list($data[$key]), 'Invalid journal plan');
+            foreach ($data[$key] as $step) {
+                demand(is_array($step) && array_keys($step) === ['id', 'sha256'] && is_string($step['id']) && $step['id'] !== '' && validDigest($step['sha256']), 'Malformed journal plan step');
+                demand(!isset($seen[$step['id']]), 'Duplicate journal plan step');
+                $seen[$step['id']] = true;
+            }
+        }
+    }
+}
+
+/** Inspection reads only, including when a run failed or stopped between events. */
+function inspectJournal(string $path, string $manifest, string $candidate, string $runId, ?string $expectedDigest = null): array {
+    demand(is_file($path), 'Execution journal is not a readable file');
+    $handle = fopen($path, 'rb');
+    demand(is_resource($handle), 'Execution journal unavailable');
+    try {
+        return Bd03Journal::inspect($handle, $manifest, $candidate, $runId, $expectedDigest);
+    } finally {
+        fclose($handle);
+    }
+}
+
+if (realpath($_SERVER['SCRIPT_FILENAME']??'')===__FILE__) {
+    try { main($argv); }
+    catch (Throwable $e) { fwrite(STDERR,"BD-03: ".$e->getMessage().PHP_EOL); exit(4); }
 }

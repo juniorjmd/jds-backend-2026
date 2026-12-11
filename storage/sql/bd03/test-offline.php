@@ -104,27 +104,7 @@ if (PHP_OS_FAMILY === 'Windows') {
 assertEffectivePrivileges(['PROCEDURE:sp_login'=>['SELECT:usuarios','EXECUTE:sp_login']],['SELECT:usuarios'=>true,'EXECUTE:sp_login'=>true]);
 assertEffectivePrivileges(['PROCEDURE:sp_login'=>['SELECT']],['SELECT'=>true]);
 rejects(fn()=>assertEffectivePrivileges(['PROCEDURE:sp_login'=>['UPDATE:usuarios']],['SELECT:usuarios'=>true]));
-$p=tempnam(sys_get_temp_dir(),'bd03');
-try {
- file_put_contents($p,json_encode(['event'=>'started','id'=>'TABLE:x','sha256'=>str_repeat('a',64)]).PHP_EOL);
- rejects(fn()=>inspectJournal($p,$manifest??str_repeat('a',64),[]));
- file_put_contents($p,json_encode(['event'=>'completed','id'=>'TABLE:x','sha256'=>str_repeat('a',64)]).PHP_EOL,FILE_APPEND);
- rejects(fn()=>inspectJournal($p,str_repeat('a',64),[]));
-} finally {unlink($p);}
-$manifest=str_repeat('b',64);
-$steps=[['id'=>'TABLE:estado_registro','sql'=>'CREATE TABLE `estado_registro` (`id` INT)','sha256'=>hash('sha256','CREATE TABLE `estado_registro` (`id` INT)')]];
-$p=tempnam(sys_get_temp_dir(),'bd03-chain');
-$handle=fopen($p,'c+b');
-try {
- $prev=appendChainEvent($handle,$manifest,$manifest,$steps[0],'started');
- appendChainEvent($handle,$manifest,$prev,$steps[0],'completed');
- fflush($handle);
- test(inspectJournal($p,$manifest,$steps)['completed']===1);
- fseek($handle,0,SEEK_END);
- fwrite($handle,json_encode(['manifest'=>$manifest,'prev'=>'tampered','id'=>'TABLE:estado_registro','step_hash'=>$steps[0]['sha256'],'event'=>'started','hash'=>'bad']).PHP_EOL);
- fflush($handle);
- rejects(fn()=>inspectJournal($p,$manifest,$steps));
-} finally {fclose($handle);unlink($p);}
+$manifest = str_repeat('b', 64);
 function signOffline(array $document, OpenSSLAsymmetricKey $key): array {
     $bytes = json_encode($document, JSON_THROW_ON_ERROR);
     demand(openssl_sign($bytes, $signature, $key, OPENSSL_ALGO_SHA256), 'Unable to sign synthetic evidence');
@@ -139,25 +119,32 @@ $approvalPublic = openssl_pkey_get_details($approvalKey)['key'];
 $candidate = hash_file('sha256', __DIR__.'/install.php');
 $identities = [$installer, $definer, $runtime];
 $actor = ['role' => 'dba', 'user' => 'dba_qa', 'host' => 'localhost'];
+$routineVerifier = ['role' => 'verifier', 'user' => 'bd03_verifier', 'host' => 'localhost'];
+validateRoutineVerifier($routineVerifier, $identities, $actor);
+rejects(fn() => validateRoutineVerifier(array_replace($routineVerifier, ['user' => $installer['user']]), $identities, $actor));
+rejects(fn() => validateRoutineVerifier(array_replace($routineVerifier, ['user' => $actor['user']]), $identities, $actor));
 $now = time();
 $binding = ['manifest_sha256' => $manifest, 'candidate_sha256' => $candidate, 'target' => $target, 'issued_at' => $now, 'expires_at' => $now + 300];
-$approval = $binding + ['issuer_key_sha256' => signerFingerprint($approvalPublic), 'purpose' => 'BD03_QA_INSTALL', 'dba_actor' => $actor];
+$approval = $binding + ['issuer_key_sha256' => signerFingerprint($approvalPublic), 'purpose' => 'BD03_QA_INSTALL', 'dba_actor' => $actor, 'routine_verifier' => $routineVerifier];
 [$approvalPayload, $approvalSignature] = signOffline($approval, $approvalKey);
 test(verifyApproval($approvalPayload, $approvalSignature, $approvalPublic, $public, $manifest, $candidate, $target) === $approval);
 rejects(fn() => verifyApproval($approvalPayload, $approvalSignature, $approvalPublic, $approvalPublic, $manifest, $candidate, $target));
 
 $context = ['sql_mode' => 'NO_BACKSLASH_ESCAPES', 'character_set_client' => 'utf8mb4', 'collation_connection' => 'utf8mb4_general_ci', 'database_collation' => 'utf8mb4_general_ci'];
 $object = $review + ['template' => "CREATE DEFINER = {{TENANT_DEFINER}} VIEW `x` AS SELECT 'DEFINER'", 'object_dependencies' => [], 'table_dependencies' => []];
-$manifestData = ['table_order' => array_keys($tables), 'object_states' => ['VIEW:x' => ['approved' => true]]];
-$contexts = array_fill_keys(array_map(static fn(string $name): string => 'TABLE:'.$name, array_keys($tables)), $context) + ['VIEW:x' => $context];
+$procedure = array_replace($object, ['template' => "CREATE DEFINER = {{TENANT_DEFINER}} PROCEDURE audit_sample() SELECT 'sample'"]);
+$objects = ['VIEW:x' => $object, 'PROCEDURE:audit_sample' => $procedure];
+$manifestData = ['table_order' => array_keys($tables), 'object_states' => array_fill_keys(array_keys($objects), ['approved' => true])];
+$contexts = array_fill_keys(array_map(static fn(string $name): string => 'TABLE:'.$name, array_keys($tables)), $context)
+    + array_fill_keys(array_keys($objects), $context);
 $contents = [
-    'seed' => $seed, 'context' => $contexts, 'plan' => ['object_order' => ['VIEW:x'], 'execution_identities' => ['VIEW:x' => 'definer']],
+    'seed' => $seed, 'context' => $contexts, 'plan' => ['object_order' => array_keys($objects), 'execution_identities' => array_fill_keys(array_keys($objects), 'definer')],
     'grants' => $matrix, 'owner' => $definer, 'installer' => $installer, 'runtime' => $runtime, 'exclusions' => [],
 ];
 $files = array_map(static fn(array $item): string => json_encode($item, JSON_THROW_ON_ERROR), $contents);
-$prepared = prepareInstallation($manifestData, $tables, ['VIEW:x' => $object], $files, $target);
+$prepared = prepareInstallation($manifestData, $tables, $objects, $files, $target);
 $parts = partitionCreationSteps($prepared, $installer, $definer);
-test(count($parts['installer']) === 9 && count($parts['dba']) === 1);
+test(count($parts['installer']) === 9 && count($parts['dba']) === 2);
 $alteredContext = $parts['dba'][0];
 $alteredContext['context']['sql_mode'] = 'ANSI_QUOTES';
 test(stepHash($alteredContext) !== $parts['dba'][0]['sha256']);
@@ -168,18 +155,24 @@ test(true);
 rejects(fn() => verifyCreationRecord('PROCEDURE', $creation, array_replace($record, ['sql_mode' => 'ANSI_QUOTES'])));
 rejects(fn() => verifyCreationRecord('PROCEDURE', $creation, array_replace($record, ['create procedure' => "CREATE PROCEDURE p() SELECT 'a b'"])));
 $completeScope = array_fill_keys(['installer', 'definer', 'runtime'], ['global_privileges' => [], 'inherited_roles' => [], 'other_schemas' => []]);
+$routineInventory = [
+    'complete' => true, 'verifier' => $routineVerifier, 'schema' => $target['database'],
+    'schema_privileges' => ['SHOW CREATE ROUTINE'], 'global_privileges' => [], 'inherited_roles' => [],
+    'other_schemas' => [], 'grant_option' => false, 'entries' => [],
+];
 $evidence = $binding + [
+    'routine_inventory' => $routineInventory,
     'nonce' => str_repeat('c', 64), 'phase' => 'BD03_QA_PREINSTALL', 'issuer_key_sha256' => signerFingerprint($public),
     'accounts' => ['installer=bd03_installer@localhost','definer=bd03_definer@localhost','runtime=bd03_runtime@localhost'],
     'privileges' => ['status' => 'verified', 'complete_scope' => $completeScope, 'tuples' => expectedPrivilegeTuples($matrix, $target, $installer, $definer, $runtime)],
-    'dba_creation' => ['status' => 'approved', 'set_user_permanent' => false, 'definer' => $definer['user'].'@'.$definer['host'], 'actor' => $actor, 'objects' => ['VIEW:x' => $parts['dba'][0]['sha256']]],
+    'dba_creation' => ['status' => 'approved', 'set_user_permanent' => false, 'definer' => $definer['user'].'@'.$definer['host'], 'actor' => $actor, 'objects' => array_column($parts['dba'], 'sha256', 'id')],
 ];
 [$payload, $signature] = signOffline($evidence, $key);
 $files += ['evidence' => $payload, 'evidence_signature' => $signature, 'evidence_public_key' => $public];
 $approval['artifact_sha256'] = array_map(static fn(string $bytes): string => hash('sha256', $bytes), $files);
 [$approvalPayload, $approvalSignature] = signOffline($approval, $approvalKey);
 verifyInstallationBundle(verifyApproval($approvalPayload, $approvalSignature, $approvalPublic, $public, $manifest, $candidate, $target), $files);
-test(prepareInstallation($manifestData, $tables, ['VIEW:x' => $object], $files, $target) === $prepared);
+test(prepareInstallation($manifestData, $tables, $objects, $files, $target) === $prepared);
 $verified = verifyIndependentEvidence($payload, $signature, $public, $manifest, $candidate, $target, $identities, 'BD03_QA_PREINSTALL');
 verifyDbaCreationEvidence($verified, $prepared, $definer);
 verifyEffectivePrivileges($verified, $target, requiredPrivileges(['VIEW:x' => $review], [], ['VIEW:x' => 'definer']), $matrix, $installer, $definer, $runtime);
@@ -248,7 +241,7 @@ function verifyOfflineCli(array $tables, array $objects, array $manifest, array 
     }
 }
 
-verifyOfflineCli($tables, ['VIEW:x' => $object], $manifestData, $files, $evidence, $approval, $key, $approvalKey, $approvalPublic);
+verifyOfflineCli($tables, $objects, $manifestData, $files, $evidence, $approval, $key, $approvalKey, $approvalPublic);
 
 $testDir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'bd03-offline-'.bin2hex(random_bytes(12));
 demand(mkdir($testDir, 0700), 'Unable to create synthetic journal directory');
@@ -257,8 +250,25 @@ $handle = fopen($journalPath, 'x+b');
 try {
     reserveEvidenceNonce($testDir, $verified['nonce'], $target);
     $run = str_repeat('7', 64);
-    journal($handle, ['event' => 'synthetic installer completion']);
-    $checkpoint = phaseCheckpoint($run, $journalPath, 'INSTALLER_COMPLETE');
+    $ledger = Bd03Journal::start($handle, $run, $manifest, $candidate, $target, $payload, $parts);
+    $initial = inspectJournal($journalPath, $manifest, $candidate, $run);
+    test($initial['status'] === 'INSTALLER' && $initial['recovery_required'] && !$initial['automatic_resume']);
+    rejects(fn() => $ledger->append($handle, 'INSTALLER_COMPLETED'));
+    rejects(fn() => $ledger->recordStep($handle, 'STEP_COMPLETED', $parts['installer'][0]));
+    foreach ($parts['installer'] as $index => $step) {
+        $ledger->recordStep($handle, 'STEP_STARTED', $step);
+        if ($index === 0) {
+            $interrupted = inspectJournal($journalPath, $manifest, $candidate, $run);
+            test($interrupted['step_interrupted'] && $interrupted['completed'] === 0);
+            rejects(fn() => $ledger->recordStep($handle, 'STEP_STARTED', $step));
+        }
+        $ledger->recordStep($handle, 'STEP_COMPLETED', $step);
+    }
+    $ledger->append($handle, 'INSTALLER_COMPLETED');
+    $checkpoint = $ledger->checkpoint('INSTALLER_COMPLETE');
+    $waitingDba = inspectJournal($journalPath, $manifest, $candidate, $run, $checkpoint['journal_sha256']);
+    test($waitingDba['status'] === 'DBA' && $waitingDba['completed'] === 9 && $waitingDba['incomplete']);
+    rejects(fn() => $ledger->checkpoint('CREATION_COMPLETE'));
     $dba = array_replace($evidence, ['phase' => 'BD03_QA_DBA_COMPLETED', 'execution' => $checkpoint, 'nonce' => str_repeat('d', 64), 'issued_at' => $checkpoint['checkpoint_at']]);
     $dba['dba_creation']['completed'] = true;
     [$dbaPayload, $dbaSignature] = signOffline($dba, $key);
@@ -266,14 +276,51 @@ try {
     verifyDbaCompletion($receipt, $actor, $parts['dba'], $definer);
     verifyCurrentCheckpoint($journalPath, $checkpoint);
     reserveEvidenceNonce($testDir, $receipt['nonce'], $target);
-    journal($handle, ['event' => 'DBA_COMPLETED', 'prev' => $checkpoint['journal_sha256']]);
+    $ledger->recordReceipt($handle, 'DBA_COMPLETED', $checkpoint, $dbaPayload);
+    rejects(fn() => $ledger->recordReceipt($handle, 'DBA_COMPLETED', $checkpoint, $dbaPayload));
     rejects(fn() => verifyCurrentCheckpoint($journalPath, $checkpoint));
-    $final = phaseCheckpoint($run, $journalPath, 'CREATION_COMPLETE');
-    $post = array_replace($evidence, ['phase' => 'BD03_QA_POSTFLIGHT', 'execution' => $final, 'nonce' => str_repeat('f', 64), 'issued_at' => $final['checkpoint_at']]);
+    $final = $ledger->checkpoint('CREATION_COMPLETE');
+    test(inspectJournal($journalPath, $manifest, $candidate, $run)['status'] === 'POSTFLIGHT');
+    $definition = $parts['dba'][1];
+    $expectedRoutines = [$definition['id'] => $definition];
+    $postInventory = $routineInventory;
+    $postInventory['entries'] = [$definition['id'] => [
+        'definition_sha256' => hash('sha256', $definition['sql']),
+        'definer' => $definer['user'].'@'.$definer['host'], 'security_mode' => 'DEFINER',
+        'creation_context' => $context,
+    ]];
+    $post = array_replace($evidence, [
+        'phase' => 'BD03_QA_POSTFLIGHT', 'execution' => $final, 'nonce' => str_repeat('f', 64),
+        'issued_at' => $final['checkpoint_at'], 'routine_inventory' => $postInventory,
+    ]);
     [$postPayload, $postSignature] = signOffline($post, $key);
     $receipt = verifyIndependentEvidence($postPayload, $postSignature, $public, $manifest, $candidate, $target, $identities, 'BD03_QA_POSTFLIGHT', $final);
     reserveEvidenceNonce($testDir, $receipt['nonce'], $target);
-    test($receipt === $post);
+    verifyRoutineInventory($receipt, $routineVerifier, $target, $expectedRoutines, $definer);
+    $ledger->recordReceipt($handle, 'POSTFLIGHT_VERIFIED', $final, $postPayload);
+    $installed = inspectJournal($journalPath, $manifest, $candidate, $run, $ledger->digest());
+    test($receipt === $post && $installed['status'] === 'POSTFLIGHT_VERIFIED' && !$installed['incomplete'] && !$installed['automatic_resume']);
+    rejects(fn() => $ledger->recordReceipt($handle, 'POSTFLIGHT_VERIFIED', $final, $postPayload));
+    rejects(fn() => inspectJournal($journalPath, $manifest, $candidate, str_repeat('8', 64)));
+    rejects(fn() => inspectJournal($journalPath, $manifest, $candidate, $run, $final['journal_sha256']));
+    $badInventory = $postInventory;
+    $badInventory['entries'][$definition['id']]['creation_context']['sql_mode'] = 'ANSI_QUOTES';
+    rejects(fn() => verifyRoutineInventory(['routine_inventory' => $badInventory], $routineVerifier, $target, $expectedRoutines, $definer));
+    $badInventory = $postInventory;
+    $badInventory['entries'][$definition['id']]['definition_sha256'] = null;
+    rejects(fn() => verifyRoutineInventory(['routine_inventory' => $badInventory], $routineVerifier, $target, $expectedRoutines, $definer));
+    $badInventory = $postInventory;
+    $badInventory['entries'][$definition['id']]['security_mode'] = 'INVOKER';
+    rejects(fn() => verifyRoutineInventory(['routine_inventory' => $badInventory], $routineVerifier, $target, $expectedRoutines, $definer));
+    rejects(fn() => verifyRoutineInventory($receipt, $routineVerifier, $target, [], $definer));
+    rejects(fn() => verifyRoutineInventory($evidence, $routineVerifier, $target, $expectedRoutines, $definer));
+    rejects(fn() => verifyRoutineInventory([], $routineVerifier, $target, [], $definer));
+    $badScope = array_replace($routineInventory, ['schema_privileges' => ['SHOW CREATE ROUTINE', 'SELECT']]);
+    rejects(fn() => verifyRoutineInventory(['routine_inventory' => $badScope], $routineVerifier, $target, [], $definer));
+    $foreignScope = array_replace($routineInventory, ['schema' => 'other_qa']);
+    rejects(fn() => verifyRoutineInventory(['routine_inventory' => $foreignScope], $routineVerifier, $target, [], $definer));
+    $invalidObserver = array_replace($routineInventory, ['verifier' => $installer]);
+    rejects(fn() => verifyRoutineInventory(['routine_inventory' => $invalidObserver], $routineVerifier, $target, [], $definer));
     rejects(fn() => reserveEvidenceNonce($testDir, $receipt['nonce'], $aliasTarget));
     rejects(fn() => verifyIndependentEvidence($postPayload, $postSignature, $public, $manifest, $candidate, $target, $identities, 'BD03_QA_DBA_COMPLETED', $checkpoint));
     $differentRun = array_replace($final, ['id' => str_repeat('8', 64)]);
@@ -286,5 +333,61 @@ try {
     fclose($handle);
     foreach (glob($testDir.DIRECTORY_SEPARATOR.'*') as $file) unlink($file);
     rmdir($testDir);
+}
+$probe = tempnam(sys_get_temp_dir(), 'bd03-journal-');
+$handle = fopen($probe, 'r+b');
+try {
+    $oneStep = ['installer' => [$parts['installer'][0]], 'dba' => []];
+    $ledger = Bd03Journal::start($handle, $run, $manifest, $candidate, $target, $payload, $oneStep);
+    $ledger->recordStep($handle, 'STEP_STARTED', $oneStep['installer'][0]);
+    $ledger->recordFailure($handle);
+    $failed = inspectJournal($probe, $manifest, $candidate, $run);
+    test($failed['status'] === 'FAILED' && $failed['failed_phase'] === 'INSTALLER' && $failed['step_interrupted']);
+    rejects(fn() => $ledger->recordStep($handle, 'STEP_COMPLETED', $oneStep['installer'][0]));
+    $original = file_get_contents($probe);
+    $records = explode("\n", rtrim($original, "\n"));
+    fseek($handle, 0);
+    ftruncate($handle, 0);
+    fwrite($handle, $original.$records[2]."\n");
+    fflush($handle);
+    rejects(fn() => inspectJournal($probe, $manifest, $candidate, $run));
+    fseek($handle, 0);
+    ftruncate($handle, 0);
+    fwrite($handle, implode("\n", [$records[0], $records[2], $records[1]])."\n");
+    fflush($handle);
+    rejects(fn() => inspectJournal($probe, $manifest, $candidate, $run));
+    fseek($handle, 0);
+    ftruncate($handle, 0);
+    fwrite($handle, str_replace('STEP_STARTED', 'STEP_COMPLETED', $original));
+    fflush($handle);
+    rejects(fn() => inspectJournal($probe, $manifest, $candidate, $run));
+    fseek($handle, 0);
+    ftruncate($handle, 0);
+    fwrite($handle, substr($original, 0, -1));
+    fflush($handle);
+    rejects(fn() => inspectJournal($probe, $manifest, $candidate, $run));
+    fseek($handle, 0);
+    ftruncate($handle, 0);
+    $ledger = Bd03Journal::start($handle, $run, $manifest, $candidate, $target, $payload, $oneStep);
+    $ledger->recordStep($handle, 'STEP_STARTED', $oneStep['installer'][0]);
+    $ledger->recordStep($handle, 'STEP_COMPLETED', $oneStep['installer'][0]);
+    $ledger->append($handle, 'INSTALLER_COMPLETED');
+    $checkpoint = $ledger->checkpoint('CREATION_COMPLETE');
+    rejects(fn() => $ledger->recordReceipt($handle, 'DBA_COMPLETED', array_replace($checkpoint, ['stage' => 'INSTALLER_COMPLETE']), $dbaPayload));
+    $ledger->recordReceipt($handle, 'POSTFLIGHT_VERIFIED', $checkpoint, $postPayload);
+    test(inspectJournal($probe, $manifest, $candidate, $run)['status'] === 'POSTFLIGHT_VERIFIED');
+    $process = proc_open([PHP_BINARY, '-d', 'xdebug.mode=off', __DIR__.'/install.php', '--inspect-journal', $probe, $manifest, $candidate, $run, $ledger->digest()], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    demand(is_resource($process), 'Unable to run read-only journal inspection CLI');
+    fclose($pipes[0]);
+    $result = stream_get_contents($pipes[1]);
+    $error = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    demand(proc_close($process) === 0, 'Read-only journal inspection failed: '.$error);
+    $result = json_decode($result, true, 512, JSON_THROW_ON_ERROR);
+    test($result['automatic_resume'] === false && $result['supplied_digest_matched'] && $result['status'] === 'POSTFLIGHT_VERIFIED');
+} finally {
+    fclose($handle);
+    unlink($probe);
 }
 echo "PASS $n offline assertions\n";
