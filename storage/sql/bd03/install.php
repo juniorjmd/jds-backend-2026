@@ -133,8 +133,18 @@ function releaseTargetLock($handle): void {
 }
 function main(array $argv): void {
     if (($argv[1] ?? null) === '--inspect-journal') {
-        demand(in_array(count($argv), [6, 7], true), 'Expected journal path, manifest SHA-256, candidate SHA-256, run ID and optional journal SHA-256');
-        emitStatus(inspectJournal($argv[2], $argv[3], $argv[4], $argv[5], $argv[6] ?? null));
+        $prefix = null;
+        $digest = null;
+        if (count($argv) === 9 && $argv[6] === '--signed-prefix') {
+            $payload = file_get_contents($argv[7]);
+            $signature = file_get_contents($argv[8]);
+            demand(is_string($payload) && is_string($signature), 'Signed checkpoint receipt unavailable');
+            $prefix = verifyJournalCheckpointReceipt($payload, $signature, readEvidenceTrustKey());
+        } else {
+            demand(in_array(count($argv), [6, 7], true), 'Expected journal path, manifest SHA-256, candidate SHA-256, run ID and either final SHA-256 or --signed-prefix receipt signature');
+            $digest = $argv[6] ?? null;
+        }
+        emitStatus(inspectJournal($argv[2], $argv[3], $argv[4], $argv[5], $digest, $prefix));
         return;
     }
     demand(in_array(count($argv),[4,5],true),'Expected manifest directory, SHA256, approval bundle and optional --execute');
@@ -155,13 +165,10 @@ function main(array $argv): void {
     $trustPath=__DIR__.'/../../../../config/bd03-trust/public.pem';
     demand(is_file($trustPath),'Independent trust anchor not provisioned');
     $key=file_get_contents($trustPath);
-    $evidenceKeyPath=__DIR__.'/../../../../config/bd03-trust/evidence-public.pem';
-    demand(is_file($evidenceKeyPath),'Independent evidence trust anchor not provisioned');
-    $evidenceKey=file_get_contents($evidenceKeyPath);
+    $evidenceKey = readEvidenceTrustKey();
     $payload=file_get_contents($bundle.'/approval.json');
     $signature=file_get_contents($bundle.'/approval.sig');
     demand(is_string($key) && is_string($payload) && is_string($signature),'Missing approval material');
-    demand(is_string($evidenceKey), 'Unable to read independent evidence trust anchor');
     $manifestHash = $argv[2];
     $candidateHash = hash_file('sha256', __FILE__);
     demand(is_string($candidateHash), 'Unable to identify running installer');
@@ -252,8 +259,8 @@ function main(array $argv): void {
             postflight($db, $target, $m['expected_counts'] ?? [], $objects, $excluded, $installer, $owner, $runtime, $required, $matrix, $prepared, $seed, $m['missing_templates'] ?? [], $verified, $routineVerifier);
             verifyCurrentCheckpoint($journalPath, $checkpoint);
             $execution->recordReceipt($handle, 'POSTFLIGHT_VERIFIED', $checkpoint, $receipt);
-            $inspection = inspectJournal($journalPath, $manifestHash, $candidateHash, $runId, $execution->digest());
-            demand($inspection['status'] === 'POSTFLIGHT_VERIFIED', 'Incomplete execution journal');
+            $inspection = inspectJournal($journalPath, $manifestHash, $candidateHash, $runId);
+            demand($inspection['recorded_status'] === 'POSTFLIGHT_VERIFIED' && hash_equals($execution->digest(), $inspection['journal_sha256']), 'Incomplete execution journal');
         } catch (Throwable $error) {
             if (isset($execution)) {
                 try {
@@ -462,9 +469,8 @@ function verifyRoutineInventory(array $evidence, array $verifier, array $target,
     demand(is_array($actor) && count($actor) === 3 && ($actor['role'] ?? null) === $verifier['role']
         && ($actor['user'] ?? null) === $verifier['user'] && ($actor['host'] ?? null) === $verifier['host'], 'Unexpected routine verifier');
     demand(($observed['schema'] ?? null) === $target['database'], 'Routine inventory schema mismatch');
-    demand(($observed['schema_privileges'] ?? null) === ['SHOW CREATE ROUTINE']
-        && ($observed['global_privileges'] ?? null) === [] && ($observed['inherited_roles'] ?? null) === []
-        && ($observed['other_schemas'] ?? null) === [] && ($observed['grant_option'] ?? null) === false, 'Routine verifier scope was not established');
+    demand(count($observed) === 5, 'Unexpected or legacy routine inventory fields');
+    verifyRoutineVerifierPrivileges($observed['effective_privileges'] ?? [], $verifier, $target);
     $entries = $observed['entries'] ?? null;
     demand(is_array($entries) && count($entries) === count($routines) && !array_diff_key($routines, $entries), 'Routine inventory coverage mismatch');
     foreach ($routines as $id => $definition) {
@@ -478,6 +484,27 @@ function verifyRoutineInventory(array $evidence, array $verifier, array $target,
             demand(is_string($context[$field] ?? null) && $context[$field] === $definition['context'][$field], 'Routine creation context mismatch: '.$id);
         }
     }
+}
+
+function verifyRoutineVerifierPrivileges(array $inventory, array $verifier, array $target): void {
+    $coverage = $inventory['coverage'] ?? null;
+    $scopes = ['global', 'schema', 'table', 'column', 'routine', 'roles', 'grant_option'];
+    demand(count($inventory) === 3 && is_array($coverage) && count($coverage) === count($scopes), 'Incomplete effective privilege inventory for routine verifier');
+    foreach ($scopes as $scope) {
+        demand(($coverage[$scope] ?? null) === true, 'Unverified routine verifier privilege scope: '.$scope);
+    }
+    $roles = $inventory['roles'] ?? null;
+    demand(is_array($roles) && count($roles) === 5 && ($roles['public_included'] ?? null) === true, 'Incomplete effective role inventory for routine verifier');
+    foreach (['direct', 'default', 'active', 'inherited'] as $scope) {
+        demand(($roles[$scope] ?? null) === [], 'Unexpected routine verifier role assignment: '.$scope);
+    }
+    $expected = [
+        'role' => 'verifier', 'phase' => 'verification', 'user' => $verifier['user'], 'host' => $verifier['host'],
+        'schema' => $target['database'], 'grantable' => 'NO',
+    ] + privilegeDescriptor('SHOW CREATE ROUTINE');
+    $tuples = $inventory['tuples'] ?? null;
+    demand(is_array($tuples) && array_is_list($tuples) && count($tuples) === 1 && is_array($tuples[0])
+        && privilegeTupleKey($tuples[0]) === privilegeTupleKey($expected), 'Routine verifier effective privileges differ from the approved minimum');
 }
 
 function preparedDefinitions(array $prepared, array $excluded): array {
@@ -546,10 +573,23 @@ function signerFingerprint(string $key): string {
     return hash('sha256', $details['key']);
 }
 
-function verifySignedDocument(string $payload, string $signature, string $key, int $maxLifetime): array {
+function readEvidenceTrustKey(): string {
+    $path = __DIR__.'/../../../../config/bd03-trust/evidence-public.pem';
+    demand(is_file($path), 'Independent evidence trust anchor not provisioned');
+    $key = file_get_contents($path);
+    demand(is_string($key), 'Unable to read independent evidence trust anchor');
+    return $key;
+}
+
+function verifyDocumentSignature(string $payload, string $signature, string $key): array {
     demand(openssl_verify($payload, $signature, $key, OPENSSL_ALGO_SHA256) === 1, 'Invalid independent signature');
     $document = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
     demand(is_array($document) && ($document['issuer_key_sha256'] ?? null) === signerFingerprint($key), 'Document issuer is not the provisioned signer');
+    return $document;
+}
+
+function verifySignedDocument(string $payload, string $signature, string $key, int $maxLifetime): array {
+    $document = verifyDocumentSignature($payload, $signature, $key);
     $now = time();
     $issued = $document['issued_at'] ?? null;
     $expires = $document['expires_at'] ?? null;
@@ -1058,24 +1098,45 @@ final class Bd03Journal {
         return hash_final(hash_copy($this->bytes));
     }
 
-    public static function inspect($handle, string $manifest, string $candidate, string $runId, ?string $expectedDigest): array {
+    public static function inspect($handle, string $manifest, string $candidate, string $runId, ?string $expectedDigest, ?array $prefix): array {
+        demand($expectedDigest === null || $prefix === null, 'Select one journal anchor type');
         $journal = new self();
+        $coverage = null;
         while (($line = fgets($handle)) !== false) {
             demand(str_ends_with($line, "\n"), 'Truncated journal record; manual recovery required');
             $record = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
             demand(is_array($record) && json_encode($record, JSON_THROW_ON_ERROR)."\n" === $line, 'Noncanonical journal record');
             $journal->accept($record, $line);
+            if ($prefix !== null && $coverage === null && hash_equals($prefix['execution']['journal_sha256'], $journal->digest())) {
+                $stage = $prefix['execution']['stage'];
+                $expectedPhase = $stage === 'INSTALLER_COMPLETE' ? 'DBA' : 'POSTFLIGHT';
+                demand($journal->phase === $expectedPhase, 'Signed prefix ends at the wrong lifecycle phase');
+                $coverage = ['bytes' => $journal->length, 'stage' => $stage];
+            }
         }
         demand(feof($handle) && $journal->phase !== 'EMPTY', 'Unreadable or empty execution journal');
         $run = $journal->run;
         demand($run['manifest_sha256'] === $manifest && $run['candidate_sha256'] === $candidate && $run['run_id'] === $runId, 'Execution journal belongs to another run or artifact');
         $digest = $journal->digest();
         demand($expectedDigest === null || (validDigest($expectedDigest) && hash_equals($expectedDigest, $digest)), 'Execution journal digest mismatch');
-        $verified = $journal->phase === 'POSTFLIGHT_VERIFIED';
+        if ($prefix !== null) {
+            verifyCandidateBinding($prefix, $manifest, $candidate, $run['target']);
+            demand($coverage !== null && $prefix['execution']['id'] === $runId, 'Signed prefix is absent or belongs to another execution');
+        }
+        $terminal = $journal->phase === 'POSTFLIGHT_VERIFIED';
+        $finalMatched = $expectedDigest !== null;
+        $verified = $terminal && $finalMatched;
         return [
-            'status' => $journal->phase, 'completed' => $journal->completed, 'step_interrupted' => $journal->stepStarted,
+            'status' => $terminal && !$verified ? 'POSTFLIGHT_UNCONFIRMED' : $journal->phase,
+            'recorded_status' => $journal->phase, 'completed' => $journal->completed, 'step_interrupted' => $journal->stepStarted,
             'incomplete' => !$verified, 'failed_phase' => $journal->failedPhase, 'recovery_required' => !$verified, 'automatic_resume' => false,
-            'journal_sha256' => $digest, 'supplied_digest_matched' => $expectedDigest !== null,
+            'journal_sha256' => $digest, 'supplied_digest_matched' => $finalMatched,
+            'anchor' => [
+                'kind' => $finalMatched ? 'EXTERNAL_FINAL_SHA256' : ($coverage === null ? 'NONE' : 'SIGNED_PREFIX'),
+                'covered_bytes' => $finalMatched ? $journal->length : ($coverage['bytes'] ?? 0),
+                'covered_stage' => $finalMatched ? $journal->phase : ($coverage['stage'] ?? null),
+                'journal_bytes' => $journal->length,
+            ],
         ];
     }
 
@@ -1144,13 +1205,34 @@ final class Bd03Journal {
     }
 }
 
+/** An expired receipt can witness historical bytes, but grants no execution authority. */
+function verifyJournalCheckpointReceipt(string $payload, string $signature, string $key): array {
+    $receipt = verifyDocumentSignature($payload, $signature, $key);
+    $checkpoint = $receipt['execution'] ?? [];
+    $stage = match ($receipt['phase'] ?? null) {
+        'BD03_QA_DBA_COMPLETED' => 'INSTALLER_COMPLETE',
+        'BD03_QA_POSTFLIGHT' => 'CREATION_COMPLETE',
+        default => throw new RuntimeException('Receipt is not a signed execution checkpoint'),
+    };
+    demand(is_array($checkpoint) && count($checkpoint) === 4 && ($checkpoint['stage'] ?? null) === $stage
+        && validDigest($checkpoint['journal_sha256'] ?? null) && validDigest($checkpoint['id'] ?? null)
+        && validDigest($receipt['manifest_sha256'] ?? null) && validDigest($receipt['candidate_sha256'] ?? null)
+        && validDigest($receipt['nonce'] ?? null), 'Invalid signed journal checkpoint binding');
+    $started = $checkpoint['checkpoint_at'] ?? null;
+    $issued = $receipt['issued_at'] ?? null;
+    $expires = $receipt['expires_at'] ?? null;
+    demand(is_int($started) && is_int($issued) && is_int($expires) && $started > 0 && $started <= $issued
+        && $issued <= time() && $expires > $issued && $expires <= $issued + 900, 'Invalid signed checkpoint validity window');
+    return $receipt;
+}
+
 /** Inspection reads only, including when a run failed or stopped between events. */
-function inspectJournal(string $path, string $manifest, string $candidate, string $runId, ?string $expectedDigest = null): array {
+function inspectJournal(string $path, string $manifest, string $candidate, string $runId, ?string $expectedDigest = null, ?array $prefix = null): array {
     demand(is_file($path), 'Execution journal is not a readable file');
     $handle = fopen($path, 'rb');
     demand(is_resource($handle), 'Execution journal unavailable');
     try {
-        return Bd03Journal::inspect($handle, $manifest, $candidate, $runId, $expectedDigest);
+        return Bd03Journal::inspect($handle, $manifest, $candidate, $runId, $expectedDigest, $prefix);
     } finally {
         fclose($handle);
     }
