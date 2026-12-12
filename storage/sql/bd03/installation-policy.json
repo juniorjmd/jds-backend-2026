@@ -1,0 +1,80 @@
+{
+  "status": "BLOCKED_NOT_INSTALLABLE",
+  "target": {
+    "database": "jds_carwash_ux",
+    "tenant": "empresa-ux",
+    "port": 3307,
+    "server": "127.0.0.1",
+    "version": "11.5.2"
+  },
+  "preflight": [
+    "explicit orchestrator approval of final manifest and SHA",
+    "verify server identity, target tenant mapping, empty schema including routines and triggers",
+    "verify installer separate from runtime and dedicated tenant definer",
+    "verify all 331 object bodies, security modes and dependency closure",
+    "verify approved catalog and synthetic admin seed",
+    "reject cross-schema references and effective cross-tenant grants"
+  ],
+  "definer": {
+    "placeholder": "{{TENANT_DEFINER}}",
+    "preserveSecurityMode": true,
+    "identitySource": "local approved tenant owner; never root or installer",
+    "criticalPrivileges": {
+      "sp_login": {
+        "SELECT": [
+          "usuarios",
+          "estado_registro",
+          "perfil_usuario",
+          "perfiles",
+          "documentos_clientes",
+          "session"
+        ],
+        "INSERT": [
+          "session"
+        ],
+        "UPDATE": [
+          "session"
+        ]
+      },
+      "sp_actualizar_cuotas_vencidas": {
+        "SELECT": [
+          "mst_mov_cartera_cuotas",
+          "mst_mov_credito_cuotas"
+        ],
+        "UPDATE": [
+          "mst_mov_cartera_cuotas",
+          "mst_mov_credito_cuotas"
+        ]
+      },
+      "getIdEstado": {
+        "SELECT": [
+          "estado_registro"
+        ]
+      }
+    },
+    "validation": [
+      "inspect effective grants including roles and global privileges",
+      "verify runtime EXECUTE only approved routines and required table/view privileges",
+      "verify definer identities and security modes from metadata",
+      "negative cross-tenant access checks after separate authorization"
+    ]
+  },
+  "seed": {
+    "status": "BLOCKED",
+    "identification": "Require approved mapping for ID_TIPO_ID_CEDULA/NIT and catalog; no inferred IDs",
+    "administrator": "Local random secret, temporary QA SHA1 compatibility only, approved profile and explicit resources; reconcile mst_per_clientes and documentos_clientes identity; no real data",
+    "sessions": "empty"
+  },
+  "postflight": [
+    "compare object counts and normalized definitions to approved manifest",
+    "verify InnoDB, FK, catalog references and unique synthetic administrator",
+    "verify no business rows or sessions",
+    "verify tenant isolation and authorized WAMP acceptance"
+  ],
+  "recovery": [
+    "stop on first failure",
+    "record completed steps and hashes externally",
+    "isolate partially installed schema",
+    "no automatic DROP or global rollback; request approved recovery to empty state"
+  ]
+}
