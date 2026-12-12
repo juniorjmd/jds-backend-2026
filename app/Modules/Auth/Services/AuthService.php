@@ -136,6 +136,19 @@ final class AuthService
             ];
         }
 
+        $emailEnabled = filter_var(
+            $_ENV['PASSWORD_RESET_EMAIL_ENABLED'] ?? (($_ENV['APP_ENV'] ?? '') !== 'local'),
+            FILTER_VALIDATE_BOOLEAN
+        );
+        if (!$emailEnabled) {
+            return [
+                'success' => false,
+                'code' => 'PASSWORD_RESET_EMAIL_UNAVAILABLE',
+                'message' => 'El correo de recuperación no está disponible en este entorno. La contraseña no se cambió.',
+                'status' => 503,
+            ];
+        }
+
         $user = $this->repository->findUserByLogin($usuario);
 
         if ($user === null) {
@@ -158,28 +171,34 @@ final class AuthService
         }
 
         $newPassword = $this->generatePassword();
-        $updated = $this->repository->updatePassword(
-            (int) $user['ID'],
-            sha1($newPassword),
-            false
-        );
-
-        if ($updated === false) {
-            return [
-                'success' => false,
-                'code' => 'PASSWORD_RESET_FAILED',
-                'message' => 'No fue posible resetear la contraseña',
-                'status' => 500,
-            ];
+        if (!$this->repository->beginTransaction()) {
+            throw new \RuntimeException('No se pudo iniciar el restablecimiento de contraseña.');
         }
 
-        if (!$this->sendResetPasswordEmail($user, $newPassword)) {
-            return [
-                'success' => false,
-                'code' => 'PASSWORD_RESET_EMAIL_FAILED',
-                'message' => 'Error al enviar correo de notificacion',
-                'status' => 500,
-            ];
+        try {
+            if (!$this->repository->updatePassword((int) $user['ID'], sha1($newPassword), false)) {
+                return [
+                    'success' => false,
+                    'code' => 'PASSWORD_RESET_FAILED',
+                    'message' => 'No fue posible restablecer la contraseña.',
+                    'status' => 500,
+                ];
+            }
+
+            if (!$this->sendResetPasswordEmail($user, $newPassword)) {
+                return [
+                    'success' => false,
+                    'code' => 'PASSWORD_RESET_EMAIL_FAILED',
+                    'message' => 'No se pudo enviar el correo de recuperación. La contraseña no se cambió.',
+                    'status' => 503,
+                ];
+            }
+
+            if (!$this->repository->commitTransaction()) {
+                throw new \RuntimeException('No se pudo confirmar el restablecimiento de contraseña.');
+            }
+        } finally {
+            $this->repository->rollbackTransaction();
         }
 
         return [
@@ -392,7 +411,12 @@ final class AuthService
         $headers .= "MIME-Version: 1.0\r\n";
         $headers .= "Content-Type: text/html; charset=UTF-8\r\n";
 
-        return mail($to, $subject, $message, $headers);
+        set_error_handler(static fn (): bool => true, E_WARNING);
+        try {
+            return mail($to, $subject, $message, $headers);
+        } finally {
+            restore_error_handler();
+        }
     }
 
     private function splitArrayDir(mixed $value): array
