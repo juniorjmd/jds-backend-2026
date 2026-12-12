@@ -1,0 +1,25 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+deploy_key
+*.pem
+*.p12
+*.pfx
+*.key
+
+# Generated dependencies and runtime files
+/vendor/
+/storage/logs/
+/storage/framework/cache/
+/storage/cache/
+/storage/tmp/
+*.log
+*.tmp
+*.temp
+*.bak
+*.sql.gz
+
+# Local editor and OS files
+.DS_Store
+Thumbs.db

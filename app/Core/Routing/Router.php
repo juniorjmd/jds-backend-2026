@@ -5,39 +5,64 @@ namespace App\Core\Routing;
 
 use App\Core\Http\Request;
 use App\Core\Http\Response;
+use App\Core\Tenancy\TenantContext;
 use App\Modules\Admin\AdminController;
 use App\Modules\Admin\Services\AdminService;
+use App\Modules\Auth\AuthController;
 use App\Modules\Auth\AuthContext;
+use App\Modules\Auth\Repositories\AuthRepository;
+use App\Modules\Auth\Services\AuthService;
 use App\Modules\Carwash\CarwashController;
+use App\Modules\Carwash\Repositories\CarwashRepository;
 use App\Modules\Carwash\Services\CarwashService;
 use App\Modules\Documentos\DocumentosController;
+use App\Modules\Documentos\Repositories\DocumentosRepository;
 use App\Modules\Documentos\Services\DocumentosService;
 use App\Modules\DatosIniciales\DatosInicialesController;
+use App\Modules\DatosIniciales\Repositories\DatosInicialesRepository;
 use App\Modules\DatosIniciales\Services\DatosInicialesService;
 use App\Modules\Inventario\InventarioController;
+use App\Modules\Inventario\Repositories\InventarioRepository;
 use App\Modules\Inventario\Services\InventarioService;
 use App\Modules\Personas\PersonasController;
+use App\Modules\Personas\Repositories\PersonasRepository;
 use App\Modules\Personas\Services\PersonasService;
 use App\Modules\Ventas\VentasController;
+use App\Modules\Ventas\Repositories\VentasRepository;
 use App\Modules\Ventas\Services\VentasService;
 use App\Modules\Vehiculos\VehiculosController;
+use App\Modules\Vehiculos\Repositories\VehiculosRepository;
 use App\Modules\Vehiculos\Services\VehiculosService;
 
 final class Router
 {
+    private AuthRepository $authRepository;
+    private AuthContext $authContext;
+
     public function __construct(
-        private array $actionMap
-    ) {}
+        private array $actionMap,
+        private TenantContext $tenantContext
+    ) {
+        $this->authRepository = new AuthRepository($tenantContext);
+        $this->authContext = new AuthContext($this->authRepository);
+    }
 
     public function dispatch(Request $request): mixed
     {
-        $path = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH);
+        $path = parse_url(
+            (string) $request->serverValue('REQUEST_URI', $_SERVER['REQUEST_URI'] ?? ''),
+            PHP_URL_PATH
+        );
 
         if (!$path) {
             Response::fail('INVALID_ROUTE', 'Ruta inválida', 404);
         }
 
-        $path = strtolower($path);
+        $path = '/' . trim(strtolower($path), '/');
+        if ($path === '') {
+            $path = '/';
+        }
+        $this->authorizeRequest($request, $path);
         $segments = explode('/', trim($path, '/'));
         $apiIndex = array_search('api', $segments, true);
         if ($apiIndex === false) {
@@ -65,7 +90,7 @@ final class Router
 
         if ($module && $method) {
 
-            $controllerClass = "App\\Modules\\" . ucfirst($module) . "\\" . ucfirst($module) . "Controller";
+            $controllerClass = $this->resolveControllerClass($module);
 
             if (!class_exists($controllerClass)) {
                 Response::fail(
@@ -96,7 +121,7 @@ final class Router
 
         if ($module && !$method) {
 
-            $controllerClass = "App\\Modules\\" . ucfirst($module) . "\\" . ucfirst($module) . "Controller";
+            $controllerClass = $this->resolveControllerClass($module);
 
             if (class_exists($controllerClass)) {
 
@@ -110,6 +135,45 @@ final class Router
 
         // Si llega aquí, ir a legacy action router
         return $this->dispatchLegacyAction($request);
+    }
+
+    private function authorizeRequest(Request $request, string $path): void
+    {
+        $action = $request->action();
+        $isLogin = $request->method() === 'POST'
+            && $path === '/api/login'
+            && $action === 'ef2e1d89937fba9f888516293ab1e19e7ed789a5';
+
+        if ($isLogin && !$this->authContext->hasCredential($request)) {
+            return;
+        }
+
+        $isPrincipalBranchBranding = $request->method() === 'POST'
+            && $path === '/api/datosiniciales'
+            && $action === 'GET_SUCURSAL_PRINCIPAL_DATA';
+
+        if ($isPrincipalBranchBranding && !$this->authContext->hasCredential($request)) {
+            return;
+        }
+
+        $context = $this->authContext->authenticateSession($request);
+        if (($context['success'] ?? false) === false) {
+            Response::fail(
+                $context['code'] ?? 'AUTHENTICATION_REQUIRED',
+                $context['message'] ?? 'Debe enviar una credencial de sesión válida',
+                $context['status'] ?? 401
+            );
+        }
+
+        $isPasswordRecovery = $action === 'RESETEAR_USUARIO_PASS'
+            || $path === '/api/auth/resetpassword';
+        if ($isPasswordRecovery) {
+            Response::fail(
+                'PASSWORD_RECOVERY_UNAVAILABLE',
+                'La recuperación de contraseña requiere un flujo de un solo uso aprobado',
+                403
+            );
+        }
     }
 
     private function dispatchLegacyAction(Request $request): mixed
@@ -138,7 +202,7 @@ final class Router
             return $this->instantiateAndCall($handler, $request);
         }
 
-        return $handler($request);
+        return $handler($request, $this->tenantContext);
     }
 
     private function instantiateAndCall(array $handler, Request $request): mixed
@@ -146,92 +210,127 @@ final class Router
         [$class, $method] = $handler;
 
         $instance = match ($class) {
+            AuthController::class => $this->createAuthController(),
             AdminController::class => $this->createAdminController($request),
             CarwashController::class => $this->createCarwashController($request),
             InventarioController::class => $this->createInventarioController($request),
             DocumentosController::class => $this->createDocumentosController($request),
             VentasController::class => $this->createVentasController($request),
             PersonasController::class => $this->createPersonasController($request),
-            DatosInicialesController::class => $this->createDatosInicialesController(),
+            DatosInicialesController::class => $this->createDatosInicialesController($request),
             VehiculosController::class => $this->createVehiculosController($request),
             default => throw new \Exception("No factory for {$class}"),
         };
 
-        return $instance->$method();
+        return $instance instanceof AuthController
+            ? $instance->$method($request)
+            : $instance->$method();
+    }
+
+    private function createAuthController(): AuthController
+    {
+        $service = new AuthService($this->authRepository, $this->authContext, $this->tenantContext);
+
+        return new AuthController($service);
     }
 
     private function createAdminController(Request $request): AdminController
     {
-        $authContext = new AuthContext();
-        $service = new AdminService($request, $authContext);
+        $service = new AdminService($request, $this->authContext);
         return new AdminController($request, $service);
     }
 
     private function createCarwashController(Request $request): CarwashController
     {
-        $authContext = new AuthContext();
-        $service = new CarwashService($request, $authContext);
+        $service = new CarwashService($request, $this->authContext, new CarwashRepository($this->tenantContext));
         return new CarwashController($request, $service);
     }
 
     private function createInventarioController(Request $request): InventarioController
     {
-        $authContext = new AuthContext();
-        $service = new InventarioService($request, $authContext);
+        $service = new InventarioService($request, $this->authContext, new InventarioRepository($this->tenantContext));
         return new InventarioController($request, $service);
     }
 
     private function createController(string $controllerClass, Request $request): object
     {
         return match ($controllerClass) {
+            AuthController::class => $this->createAuthController(),
             AdminController::class => $this->createAdminController($request),
             CarwashController::class => $this->createCarwashController($request),
             InventarioController::class => $this->createInventarioController($request),
             DocumentosController::class => $this->createDocumentosController($request),
             VentasController::class => $this->createVentasController($request),
             PersonasController::class => $this->createPersonasController($request),
-            DatosInicialesController::class => $this->createDatosInicialesController(),
+            DatosInicialesController::class => $this->createDatosInicialesController($request),
             VehiculosController::class => $this->createVehiculosController($request),
-            default => new $controllerClass(),
+            default => throw new \RuntimeException('No tenant-aware factory is registered for this module'),
         };
     }
 
     private function createDocumentosController(Request $request): DocumentosController
     {
-        $authContext = new AuthContext();
-        $service = new DocumentosService($request, $authContext);
+        $service = new DocumentosService(
+            $request,
+            $this->authContext,
+            new DocumentosRepository($this->tenantContext)
+        );
 
         return new DocumentosController($request, $service);
     }
 
     private function createVentasController(Request $request): VentasController
     {
-        $authContext = new AuthContext();
-        $service = new VentasService($request, $authContext);
+        $service = new VentasService(
+            $request,
+            $this->authContext,
+            new VentasRepository($this->tenantContext)
+        );
 
         return new VentasController($request, $service);
     }
 
     private function createPersonasController(Request $request): PersonasController
     {
-        $authContext = new AuthContext();
-        $service = new PersonasService($request, $authContext);
+        $service = new PersonasService(
+            $request,
+            $this->authContext,
+            new PersonasRepository($this->tenantContext)
+        );
 
         return new PersonasController($request, $service);
     }
 
-    private function createDatosInicialesController(): DatosInicialesController
+    private function createDatosInicialesController(Request $request): DatosInicialesController
     {
-        $service = new DatosInicialesService();
+        $service = new DatosInicialesService(new DatosInicialesRepository($this->tenantContext));
 
-        return new DatosInicialesController($service);
+        return new DatosInicialesController($request, $service, $this->authContext);
     }
 
     private function createVehiculosController(Request $request): VehiculosController
     {
-        $authContext = new AuthContext();
-        $service = new VehiculosService($request, $authContext);
+        $service = new VehiculosService(
+            $request,
+            $this->authContext,
+            new VehiculosRepository($this->tenantContext)
+        );
 
         return new VehiculosController($request, $service);
+    }
+
+    private function resolveControllerClass(string $module): string
+    {
+        return match (strtolower($module)) {
+            'admin' => AdminController::class,
+            'carwash' => CarwashController::class,
+            'inventario' => InventarioController::class,
+            'documentos' => DocumentosController::class,
+            'ventas' => VentasController::class,
+            'personas' => PersonasController::class,
+            'datosiniciales', 'datos-iniciales' => DatosInicialesController::class,
+            'vehiculos' => VehiculosController::class,
+            default => "App\\Modules\\" . ucfirst($module) . "\\" . ucfirst($module) . "Controller",
+        };
     }
 }

@@ -11,10 +11,8 @@ class VehiculosService
     public function __construct(
         private Request $request,
         private $authContext,
-        private ?VehiculosRepository $repository = null
-    ) {
-        $this->repository ??= new VehiculosRepository();
-    }
+        private VehiculosRepository $repository
+    ) {}
 
     public function createDocumentForVehicleService(array $payload): array
     {
@@ -128,7 +126,7 @@ class VehiculosService
             $this->repository->commitTransaction();
 
             return [
-                'error' => 'ok',
+                'message' => 'Servicio vehicular ingresado correctamente',
                 'idDocumento' => $documentId,
             ];
         } catch (\Throwable $e) {

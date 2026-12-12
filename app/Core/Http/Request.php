@@ -34,6 +34,7 @@ final class Request
     public function headers(): array { return $this->headers; }
     public function body(): array { return $this->body; }
     public function query(): array { return $this->query; }
+    public function serverValue(string $key, mixed $default = null): mixed { return $this->server[$key] ?? $default; }
 
     public function action(): ?string
     {
@@ -44,8 +45,33 @@ final class Request
 
     public function header(string $name): ?string
     {
-        $key = strtolower($name);
-        return $this->headers[$key] ?? null;
+        return $this->headerValues($name)[0] ?? null;
+    }
+
+    public function headerValues(string $name): array
+    {
+        $normalizedName = strtolower($name);
+        $values = [];
+
+        foreach ($this->headers as $headerName => $value) {
+            if (strtolower((string) $headerName) === $normalizedName) {
+                $values[] = is_scalar($value) ? (string) $value : '';
+            }
+        }
+
+        $serverKeys = ['HTTP_' . strtoupper(str_replace('-', '_', $normalizedName))];
+        if ($normalizedName === 'authorization') {
+            $serverKeys[] = 'REDIRECT_HTTP_AUTHORIZATION';
+        }
+
+        foreach ($serverKeys as $serverKey) {
+            if (array_key_exists($serverKey, $this->server)) {
+                $value = $this->server[$serverKey];
+                $values[] = is_scalar($value) ? (string) $value : '';
+            }
+        }
+
+        return array_values(array_unique($values, SORT_STRING));
     }
 
 
@@ -65,18 +91,19 @@ final class Request
 
     public function bearerToken(): ?string
     {
-        $authorization = $this->header('authorization');
+        $authorizationValues = $this->headerValues('authorization');
 
-        if ($authorization === null) {
+        if (count($authorizationValues) !== 1) {
             return null;
         }
 
-        if (preg_match('/^Bearer\s+(.+)$/i', $authorization, $matches) !== 1) {
+        if (preg_match('/^Bearer\s+(\S+)$/i', trim($authorizationValues[0]), $matches) !== 1) {
             return null;
         }
 
-        return trim($matches[1]) !== '' ? trim($matches[1]) : null;
+        return $matches[1];
     }
+
     private static function getAllHeadersSafe(): array
     {
         $headers = [];
@@ -90,9 +117,29 @@ final class Request
         if (isset($_SERVER['CONTENT_TYPE'])) {
             $headers['content-type'] = (string)$_SERVER['CONTENT_TYPE'];
         }
-        if (isset($_SERVER['HTTP_AUTHORIZATION'])) {
-            $headers['authorization'] = (string)$_SERVER['HTTP_AUTHORIZATION'];
+
+        $authorizationValues = [];
+        foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION'] as $serverKey) {
+            if (isset($_SERVER[$serverKey])) {
+                $authorizationValues[] = (string) $_SERVER[$serverKey];
+            }
         }
+
+        if (function_exists('getallheaders')) {
+            foreach (getallheaders() ?: [] as $name => $value) {
+                if (strtolower((string) $name) === 'authorization') {
+                    $authorizationValues[] = (string) $value;
+                }
+            }
+        }
+
+        if ($authorizationValues !== []) {
+            $headers['authorization'] = implode(
+                ',',
+                array_values(array_unique($authorizationValues, SORT_STRING))
+            );
+        }
+
         return $headers;
     }
 }

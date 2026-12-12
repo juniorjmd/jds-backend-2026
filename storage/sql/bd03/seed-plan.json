@@ -1,0 +1,210 @@
+{
+  "status": "blocked_pending_approval",
+  "catalogs": {
+    "estado_registro": [
+      {
+        "id": 1,
+        "estado": "A",
+        "nombre_estado": "Activo"
+      },
+      {
+        "id": 2,
+        "estado": "I",
+        "nombre_estado": "Inactivo"
+      }
+    ],
+    "recurso_tipo": [
+      {
+        "idtipoRecurso": 14,
+        "nombre_recurso": "menu"
+      }
+    ],
+    "identification": {
+      "status": "blocked",
+      "parameters": [
+        "ID_TIPO_ID_CEDULA",
+        "ID_TIPO_ID_NIT"
+      ]
+    },
+    "resources": {
+      "source": "pinned inventory permission_catalog",
+      "grant": "explicit PO approval required"
+    },
+    "documents": {
+      "status": "unresolved",
+      "sources": [
+        "approved versioned technical catalog",
+        "PO approved product catalog"
+      ],
+      "filter_id": null,
+      "opening_document_id": null
+    },
+    "recovery": {
+      "reference": "jds-docs-2026/02-base-de-datos/catalogos/inventario_respaldos.md",
+      "blob": "9c5c16ad0ee6ff3a087f5a13abb79b2843972a52",
+      "status": "recovered_private_pending_transformation",
+      "allowed_tables_candidates": [
+        "mst_per_clientes_tipos_id",
+        "tipos_de_documentos"
+      ],
+      "rule": "Only PO-approved technical rows and columns, no commercial or personal data, no restoration, no inferred IDs",
+      "source_sha256": "b95c15fcd03451c0d7c0126f01ac8e441925943ba75b5f72706fdc7865b8f210",
+      "artifact_sha256": "a5bf98f2cade1dff0cc12f70ed836816fc84c2bf038abfd3ae452b816ee52216",
+      "counts": {
+        "mst_per_clientes_tipos_id": 14,
+        "tipos_de_documentos": 25,
+        "cnt_clase": 9,
+        "cnt_grupos": 52,
+        "cnt_cuenta": 333,
+        "cnt_cuentas": 2377
+      },
+      "source_message": "COP-ORQ-ME-011-001",
+      "publish_rows": false,
+      "contract": {
+        "version": 1,
+        "encoding": "UTF-8 JSON",
+        "packages": [
+          "technical",
+          "traditional",
+          "homologation",
+          "qa"
+        ],
+        "metadata": [
+          "source_sha256",
+          "artifact_sha256",
+          "schema_reference",
+          "row_counts",
+          "validation_results"
+        ],
+        "technical": {
+          "tables": [
+            "mst_per_clientes_tipos_id",
+            "tipos_de_documentos"
+          ],
+          "preserve_ids": true,
+          "require_current_ddl_compatibility": true,
+          "require_explicit_parameter_mapping": true
+        },
+        "traditional": {
+          "tables": [
+            "cnt_clase",
+            "cnt_grupos",
+            "cnt_cuenta",
+            "cnt_cuentas"
+          ],
+          "preserve_keys": true,
+          "codes_as_strings": true,
+          "duplicate_codes": "report_not_merge"
+        },
+        "homologation": {
+          "status": "pending_professional_review",
+          "allow_ambiguous_mapping": false
+        },
+        "qa": {
+          "status": "counts_only",
+          "exclude": [
+            "credentials",
+            "sessions",
+            "personal_data"
+          ],
+          "separate_from_seed": true
+        }
+      }
+    },
+    "inventory_permissions": {
+      "source": "storage/sql/2026-12-04_inventario_integridad_schema.sql",
+      "blob": "cc86d7f367b4f1eee9033e7844c5156560613d1b",
+      "grant": "none automatically"
+    }
+  },
+  "administrator": {
+    "status": "blocked",
+    "tables": [
+      "mst_per_clientes",
+      "documentos_clientes",
+      "usuarios",
+      "perfiles",
+      "perfil_usuario",
+      "perfil_recurso"
+    ],
+    "secret": "generated locally, never committed",
+    "sessions": "empty",
+    "mapping": "approved identification and coherent synthetic person identity required",
+    "employee_required_for_login": false,
+    "employee_required_for_login_status": "proposed; verify actual login and configuration consumers",
+    "operational_box_required": false,
+    "operational_box_required_status": "proposed; verify actual login and configuration consumers",
+    "login_evidence": {
+      "source": "app/Modules/Auth/Services/AuthService.php",
+      "blob": "120d03751c3ee25dba2234bf63795ac5f3f94a3b",
+      "status": "static service inspection only"
+    }
+  },
+  "source": "COP-ORQ-ME-008-002 and COP-ORQ-ME-009-005; no invented IDs",
+  "lifecycle": {
+    "installation": {
+      "requires": [
+        "approved structural closure",
+        "approved creation context and owner",
+        "technical identity and profile",
+        "independent approval"
+      ],
+      "operational_boxes_required": false,
+      "operational_employees_required": false,
+      "commercial_rows_required": false
+    },
+    "configuration": {
+      "requires": [
+        "authenticated administrator",
+        "approved configuration permissions"
+      ],
+      "commercial_operations_allowed": false
+    },
+    "commercial_activation": {
+      "requires": [
+        "approved document mapping",
+        "approved accounting mapping",
+        "valid assigned box and establishment where required",
+        "valid user employee relation where required",
+        "authorized action and scope"
+      ]
+    }
+  },
+  "evidence": {
+    "source": "COP-ORQ-ME-010-002; PO reported, not independently reproduced",
+    "document_catalog_rows": 0,
+    "boxes_reported_empty": true,
+    "employee_relation_for_qa_user": null,
+    "account_mapping_observed": false,
+    "operation_id_auto_increment": true,
+    "operation_document_fk_observed": false
+  },
+  "cop_012_002": {
+    "source_sha256": "b95c15fcd03451c0d7c0126f01ac8e441925943ba75b5f72706fdc7865b8f210",
+    "manifest_sha256": "d619909bc30e74212dd6198bae7f46eeba9aa8a1eb16969ec37b97b1c1f4ec11",
+    "packages": {
+      "technical": {
+        "sha256": "2dc157bf3b7c13dc3723ea695484f627c4801ad4a601d7e02ee23f64175722cc",
+        "rows": 39,
+        "parameters": 2
+      },
+      "traditional": {
+        "sha256": "e2ab48505124fe2d5c94fab6bd1e43f458a3e049d74c644bf8af48587616fb1d",
+        "rows": 2771
+      },
+      "homologation": {
+        "sha256": "daedd78f069eac2ce0f55d6e5043ee606933ec084702b7e8a26614474e64f689",
+        "pending": 8313
+      },
+      "qa": {
+        "sha256": "0b6d82d476e41448bde3a55c23632b7f1b995d24dd4a8103e97a5ae85ef95e7a",
+        "included": 291,
+        "retained": 2277,
+        "projections": 280
+      }
+    },
+    "status": "reported_private_not_independently_verified",
+    "qa_import_allowed": false,
+    "mappings_approved": false
+  }
+}

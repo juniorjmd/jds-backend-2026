@@ -8,22 +8,48 @@ use App\Modules\Auth\Repositories\AuthRepository;
 
 final class AuthContext
 {
+    private ?array $authenticatedContext = null;
+
     public function __construct(
-        private ?AuthRepository $repository = null
-    ) {
-        $this->repository ??= new AuthRepository();
+        private AuthRepository $repository
+    ) {}
+
+    public function hasCredential(Request $request): bool
+    {
+        return $this->resolveToken($request)['present'];
     }
 
-    public function resolve(Request $request): array
+    public function authenticateSession(Request $request): array
     {
-        $token = $this->resolveToken($request);
+        $credential = $this->resolveToken($request);
+        $token = $credential['token'];
 
         if ($token === null) {
+            if ($credential['present']) {
+                return $this->fail(
+                    'INVALID_SESSION_CREDENTIAL',
+                    'La credencial de sesión está vacía, malformada o es contradictoria',
+                    401
+                );
+            }
+
             return $this->fail(
-                'VALIDATION_ERROR',
-                'Debe enviar key_registro o un bearer token',
-                422
+                'AUTHENTICATION_REQUIRED',
+                'Debe enviar una credencial de sesión válida',
+                401
             );
+        }
+
+        if ($this->authenticatedContext !== null) {
+            if (!hash_equals($this->authenticatedContext['token'], $token)) {
+                return $this->fail(
+                    'AUTHENTICATION_CONTEXT_MISMATCH',
+                    'La credencial de sesión no coincide con el contexto autenticado',
+                    401
+                );
+            }
+
+            return $this->authenticatedContext;
         }
 
         $session = $this->repository->findSessionByToken($token);
@@ -38,7 +64,7 @@ final class AuthContext
         if (($session['estado'] ?? null) !== 'A') {
             return $this->fail(
                 'SESSION_EXPIRED',
-                'La session ha expirado.',
+                'La sesión ha expirado',
                 401
             );
         }
@@ -56,12 +82,45 @@ final class AuthContext
         if ($user === null) {
             return $this->fail(
                 'USER_NOT_FOUND',
-                'Usuario no existe en la base de datos',
-                404
+                'La sesión no tiene un usuario válido asociado',
+                401
             );
         }
 
-        $invoker = trim((string) $request->input('invoker', ''));
+        $this->authenticatedContext = [
+            'success' => true,
+            'status' => 200,
+            'token' => $token,
+            'session' => $session,
+            'user' => $user,
+        ];
+
+        return $this->authenticatedContext;
+    }
+
+    public function isAuthenticated(): bool
+    {
+        return $this->authenticatedContext !== null;
+    }
+
+    public function resolve(
+        Request $request,
+        bool $useRequestInvoker = true,
+        ?string $requiredResource = null
+    ): array
+    {
+        $authenticatedContext = $this->authenticateSession($request);
+        if (($authenticatedContext['success'] ?? false) === false) {
+            return $authenticatedContext;
+        }
+
+        $token = $authenticatedContext['token'];
+        $session = $authenticatedContext['session'];
+        $user = $authenticatedContext['user'];
+
+        $invoker = $useRequestInvoker
+            ? trim((string) $request->input('invoker', ''))
+            : '';
         $permissionRows = $this->repository->getPerfilRecursos(
             (int) ($user['id_perfil'] ?? 0),
             $invoker !== '' ? $invoker : null
@@ -71,6 +130,14 @@ final class AuthContext
             return $this->fail(
                 'USER_WITHOUT_PERMISSIONS',
                 'Usuario sin permisos asignados',
+                403
+            );
+        }
+
+        if ($requiredResource !== null && !$this->hasResourcePermission($permissionRows, $requiredResource)) {
+            return $this->fail(
+                'RESOURCE_PERMISSION_REQUIRED',
+                'El usuario no tiene permisos para este recurso',
                 403
             );
         }
@@ -101,23 +168,101 @@ final class AuthContext
         ];
     }
 
-    private function resolveToken(Request $request): ?string
+    public function getUserWarehouseScopes(int $userId): array
     {
-        $candidates = [
-            $request->input('key_registro'),
-            $request->input('_llaveSession'),
-            $request->bearerToken(),
-        ];
+        return $this->repository->getUserWarehouseScopes($userId);
+    }
 
-        foreach ($candidates as $candidate) {
-            $value = trim((string) $candidate);
+    public function getUserSalesWarehouseScopes(int $userId): array
+    {
+        return $this->repository->getUserSalesWarehouseScopes($userId);
+    }
 
-            if ($value !== '') {
-                return $value;
+    private function hasResourcePermission(array $permissionRows, string $resource): bool
+    {
+        $resource = strtolower(trim($resource, " \t\n\r\0\x0B/"));
+        if ($resource === '') {
+            return false;
+        }
+
+        foreach ($permissionRows as $row) {
+            $name = strtolower((string) ($row['nombre_recurso'] ?? ''));
+            $displayName = strtolower((string) ($row['display_nombre'] ?? ''));
+            $paths = array_map(
+                static fn (string $path): string => strtolower(trim($path, " \t\n\r\0\x0B/")),
+                explode(',', (string) ($row['arrayDir'] ?? ''))
+            );
+            if ($name === $resource
+                || $displayName === $resource
+                || in_array($resource, $paths, true)) {
+                return true;
             }
         }
 
-        return null;
+        return false;
+    }
+
+    private function resolveToken(Request $request): array
+    {
+        $candidates = [];
+        $present = false;
+
+        foreach (['key_registro', '_key_registro', '_llaveSession', '__llaveSession'] as $key) {
+            foreach ([$request->body(), $request->query()] as $source) {
+                if (!array_key_exists($key, $source)) {
+                    continue;
+                }
+
+                $present = true;
+                $candidate = $source[$key];
+                if (!is_string($candidate) && !is_int($candidate)) {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $value = trim((string) $candidate);
+                if ($value === '') {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $candidates[] = $value;
+            }
+        }
+
+        foreach ($request->headerValues('x-session-token') as $headerValue) {
+            $present = true;
+            foreach (explode(',', $headerValue) as $candidate) {
+                $value = trim($candidate);
+                if ($value === '') {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $candidates[] = $value;
+            }
+        }
+
+        foreach ($request->headerValues('authorization') as $headerValue) {
+            $present = true;
+            foreach (explode(',', $headerValue) as $authorization) {
+                if (preg_match('/^Bearer\s+(\S+)$/i', trim($authorization), $matches) !== 1) {
+                    return ['present' => true, 'token' => null];
+                }
+
+                $candidates[] = $matches[1];
+            }
+        }
+
+        if (!$present || $candidates === []) {
+            return ['present' => $present, 'token' => null];
+        }
+
+        $token = $candidates[0];
+        foreach (array_slice($candidates, 1) as $candidate) {
+            if (!hash_equals($token, $candidate)) {
+                return ['present' => true, 'token' => null];
+            }
+        }
+
+        return ['present' => true, 'token' => $token];
     }
 
     private function buildPermissionTree(array $permissionRows, int $parentId): array

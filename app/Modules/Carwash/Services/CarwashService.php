@@ -4,17 +4,19 @@ declare(strict_types=1);
 namespace App\Modules\Carwash\Services;
 
 use App\Core\Http\Request;
-use App\Modules\Auth\AuthContext;
+use App\Modules\Carwash\Repositories\CarwashRepository;
 
 class CarwashService
 {
     private Request $request;
-    private $authContext; // Flexible, puede ser AuthContext o cualquier objeto con método user()
+    private object $authContext;
+    private CarwashRepository $repository;
 
-    public function __construct(Request $request, $authContext)
+    public function __construct(Request $request, object $authContext, CarwashRepository $repository)
     {
         $this->request = $request;
         $this->authContext = $authContext;
+        $this->repository = $repository;
     }
 
     /**
@@ -27,23 +29,25 @@ class CarwashService
      */
     public function openBox(string $motivo = '', float $initialAmount = 0): array
     {
-        $authResult = $this->authContext->resolve($this->request);
-        
-        if (!($authResult['success'] ?? false)) {
-            throw new \Exception('Usuario no autenticado');
-        }
-        
-        $usuario = $authResult['compact_user'];
+        $usuario = $this->resolveCompactUser();
+        $requestedBoxId = $this->resolveRequestedBoxId();
+        $this->requireValidBoxId($requestedBoxId);
 
-        // TODO: Implementar lógica con BD cuando esté disponible
-        // Por ahora retorna dato simulado para tests
+        $rows = $this->repository()->openBox((int) ($usuario['id'] ?? 0), $requestedBoxId, $initialAmount);
+        $firstRow = $this->assertProcedureSuccess($rows, 'abrir_caja');
+        $box = $this->repository()->getBoxById($requestedBoxId);
+
         return [
-            'caja_id' => 1,
-            'usuario' => $usuario['nombre'] ?? 'anonymous',
-            'estado' => 'ABIERTA',
-            'fecha_hora_apertura' => date('Y-m-d H:i:s'),
-            'monto_inicial' => $initialAmount,
-            'motivo' => $motivo
+            'message' => $this->procedureMessage($firstRow, 'Caja abierta correctamente'),
+            'box' => [
+                'caja_id' => $requestedBoxId,
+                'requested_caja_id' => $requestedBoxId,
+                'usuario' => (string) ($box['nombreUsuarioEstadoCaja'] ?? $usuario['nombre'] ?? 'anonymous'),
+                'estado' => (string) ($box['nombreEstado'] ?? 'ABIERTA'),
+                'fecha_hora_apertura' => (string) ($box['fechaEstadoCaja'] ?? date('Y-m-d H:i:s')),
+                'monto_inicial' => $initialAmount,
+                'motivo' => $motivo,
+            ],
         ];
     }
 
@@ -55,21 +59,15 @@ class CarwashService
      */
     public function closeBox(): array
     {
-        $usuario = $this->authContext->user();
-        
-        if (!$usuario) {
-            throw new \Exception('Usuario no autenticado');
-        }
+        $usuario = $this->resolveCompactUser();
+        $requestedBoxId = $this->resolveRequestedBoxId();
+        $this->requireValidBoxId($requestedBoxId);
+        $rows = $this->repository()->closeBox((int) ($usuario['id'] ?? 0), $requestedBoxId);
+        $firstRow = $this->assertProcedureSuccess($rows, 'cerrarCaja');
 
-        // TODO: Implementar lógica con BD cuando esté disponible
         return [
-            'caja_id' => 1,
-            'usuario' => $usuario['USUARIO'] ?? 'anonymous',
-            'estado' => 'CERRADA',
-            'fecha_hora_cierre' => date('Y-m-d H:i:s'),
-            'total_entrada' => 2500000,
-            'total_salida' => 1200000,
-            'saldo' => 1300000
+            'message' => $this->procedureMessage($firstRow, 'Caja cerrada correctamente'),
+            'summary' => $this->fetchSummary($requestedBoxId, false),
         ];
     }
 
@@ -81,17 +79,15 @@ class CarwashService
      */
     public function closePartialBox(): array
     {
-        $usuario = $this->authContext->user();
-        
-        if (!$usuario) {
-            throw new \Exception('Usuario no autenticado');
-        }
+        $usuario = $this->resolveCompactUser();
+        $requestedBoxId = $this->resolveRequestedBoxId();
+        $this->requireValidBoxId($requestedBoxId);
+        $rows = $this->repository()->closePartialBox((int) ($usuario['id'] ?? 0), $requestedBoxId);
+        $firstRow = $this->assertProcedureSuccess($rows, 'sp_cerrarCajaParcial');
 
         return [
-            'caja_id' => 1,
-            'usuario' => $usuario['USUARIO'] ?? 'anonymous',
-            'estado' => 'PARCIALMENTE_CERRADA',
-            'fecha_hora_cierre' => date('Y-m-d H:i:s')
+            'message' => $this->procedureMessage($firstRow, 'Caja cerrada parcialmente'),
+            'summary' => $this->fetchSummary($requestedBoxId, true),
         ];
     }
 
@@ -103,22 +99,141 @@ class CarwashService
      */
     public function getBoxSummary(): array
     {
-        $usuario = $this->authContext->user();
-        
-        if (!$usuario) {
-            throw new \Exception('Usuario no autenticado');
+        $this->resolveCompactUser();
+        $requestedBoxId = $this->resolveRequestedBoxId();
+        $this->requireValidBoxId($requestedBoxId);
+
+        return [
+            'summary' => $this->fetchSummary($requestedBoxId, false),
+        ];
+    }
+
+    private function resolveCompactUser(): array
+    {
+        $authResult = $this->authContext->resolve($this->request);
+
+        if (!($authResult['success'] ?? false)) {
+            throw new \Exception($authResult['message'] ?? 'Usuario no autenticado');
         }
 
-        // TODO: Query a BD para obtener movimientos reales
-        return [
-            'caja_id' => 1,
-            'usuario' => $usuario['USUARIO'] ?? 'anonymous',
-            'estado' => 'ABIERTA',
-            'total_entrada' => 2500000,
-            'total_salida' => 1200000,
-            'total_neto' => 1300000,
-            'movimientos_count' => 15,
-            'fecha_hora_apertura' => date('Y-m-d H:i:s', strtotime('-2 hours'))
-        ];
+        return $authResult['compact_user'] ?? [];
+    }
+
+    private function resolveRequestedBoxId(): ?int
+    {
+        $legacyParams = $this->request->input('_parametro', []);
+
+        if (!is_array($legacyParams)) {
+            return null;
+        }
+
+        $boxId = (int) ($legacyParams['idCaja'] ?? 0);
+
+        return $boxId > 0 ? $boxId : null;
+    }
+
+    private function fetchSummary(int $boxId, bool $partial): array
+    {
+        $rows = $partial
+            ? $this->repository()->getPartialBoxSummary($boxId)
+            : $this->repository()->getBoxSummary($boxId);
+
+        if ($rows === []) {
+            $fallbackRow = $partial
+                ? $this->repository()->getLatestPartialBoxSummaryFallback($boxId)
+                : $this->repository()->getLatestBoxSummaryFallback($boxId);
+
+            if ($fallbackRow !== null) {
+                $rows = [$fallbackRow];
+            }
+        }
+
+        if ($rows === []) {
+            throw new \RuntimeException('Error al obtener el resumen de la caja', 500);
+        }
+
+        $summary = [];
+        foreach ($rows as $row) {
+            if (!isset($row['OBJ'])) {
+                continue;
+            }
+
+            $decoded = json_decode((string) $row['OBJ'], true);
+            if (is_array($decoded)) {
+                $summary = $this->normalizeSummaryRow($decoded, $row, $partial);
+                break;
+            }
+        }
+
+        if ($summary === []) {
+            throw new \RuntimeException('Error al decodificar el resumen de la caja', 500);
+        }
+
+        return $summary;
+    }
+
+    private function normalizeSummaryRow(array $decoded, array $row, bool $partial): array
+    {
+        $boxId = (int) ($decoded['caja_id'] ?? $decoded['caja']['id'] ?? $row['id_Caja'] ?? 0);
+
+        if (!isset($decoded['caja_id']) && $boxId > 0) {
+            $decoded['caja_id'] = $boxId;
+        }
+
+        if (!isset($decoded['estado'])) {
+            $estadoCaja = (int) ($row['estadoCaja'] ?? 0);
+            $decoded['estado'] = $partial
+                ? ($estadoCaja === 3 ? 'PARCIALMENTE_CERRADA' : ($estadoCaja === 1 ? 'ABIERTA' : 'CERRADA'))
+                : ($estadoCaja === 1 ? 'ABIERTA' : 'CERRADA');
+        }
+
+        if (!isset($decoded['usuario'])) {
+            $decoded['usuario'] = (string) ($row['NusuarioApertura'] ?? $row['nombreUsuarioApertura'] ?? '');
+        }
+
+        if (!isset($decoded['arrPagos']) || !is_array($decoded['arrPagos'])) {
+            $decoded['arrPagos'] = [];
+        }
+
+        return $decoded;
+    }
+
+    private function assertProcedureSuccess(array $rows, string $procedureName): array
+    {
+        if ($rows === []) {
+            throw new \RuntimeException("Error de datos, Procedimiento: {$procedureName} sin respuesta", 500);
+        }
+
+        $firstRow = $rows[0];
+        $procedureResult = isset($firstRow['_result']) ? (int) $firstRow['_result'] : 100;
+
+        if ($procedureResult !== 100) {
+            $message = trim((string) ($firstRow['msg'] ?? ''));
+            if ($message === '') {
+                $message = "Error de datos, Procedimiento: {$procedureName}";
+            }
+
+            throw new \RuntimeException($message, 400);
+        }
+
+        return $firstRow;
+    }
+
+    private function procedureMessage(array $row, string $defaultMessage): string
+    {
+        $message = trim((string) ($row['msg'] ?? ''));
+        return $message !== '' ? $message : $defaultMessage;
+    }
+
+    private function requireValidBoxId(?int $boxId): void
+    {
+        if ($boxId === null || $boxId <= 0) {
+            throw new \RuntimeException('Error de datos, faltan uno o más valores para la consulta', 422);
+        }
+    }
+
+    private function repository(): CarwashRepository
+    {
+        return $this->repository;
     }
 }

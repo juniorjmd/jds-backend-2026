@@ -10,10 +10,8 @@ use App\Modules\Auth\Services\AuthService;
 final class AuthController
 {
     public function __construct(
-        private ?AuthService $service = null
-    ) {
-        $this->service ??= new AuthService();
-    }
+        private AuthService $service
+    ) {}
 
     public function index(Request $request): array
     {
@@ -64,6 +62,15 @@ final class AuthController
         $result = $this->service->setPassword($request);
 
         $this->failIfNeeded($result, 'Error actualizando contraseña');
+
+        return $result['data'] ?? [];
+    }
+
+    public function logout(Request $request): array
+    {
+        $result = $this->service->logout($request);
+
+        $this->failIfNeeded($result, 'Error cerrando sesión');
 
         return $result['data'] ?? [];
     }

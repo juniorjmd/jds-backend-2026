@@ -25,12 +25,13 @@ class VentasController
                 documentOrder: (int) $this->request->input('ordenDocumento', 0),
                 payments: $this->normalizePayments($this->request->input('pagos', [])),
                 installments: (int) $this->request->input('numCuotas', 1),
-                installmentDays: (int) $this->request->input('numDiasCuotas', 30)
+                installmentDays: (int) $this->request->input('numDiasCuotas', 30),
+                requestId: (string) $this->request->input('_request_id', '')
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('ASSIGN_PURCHASE_CREDIT_PAYMENTS_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendPurchaseLegacyError($e);
         }
     }
 
@@ -45,12 +46,13 @@ class VentasController
                 externalInvoice: (string) $this->request->input('facturaExterna', ''),
                 supplierId: (int) $this->request->input('proveedor', 0),
                 establishmentId: (int) $this->request->input('establecimiento', 0),
-                date: (string) $this->request->input('fecha', '')
+                date: (string) $this->request->input('fecha', ''),
+                requestId: (string) $this->request->input('_request_id', '')
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('UPDATE_PURCHASE_CREDIT_PAYMENTS_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendPurchaseLegacyError($e);
         }
     }
 
@@ -65,9 +67,9 @@ class VentasController
                 remision: (bool) $this->request->input('remision', false)
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('ASSIGN_SALES_CREDIT_PAYMENTS_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
         }
     }
 
@@ -79,9 +81,40 @@ class VentasController
                 payments: $this->normalizePayments($this->request->input('pagos', []))
             );
 
-            Response::ok($result);
-        } catch (\Exception $e) {
-            Response::fail('ASSIGN_CREDIT_INSTALLMENT_PAYMENT_ERROR', $e->getMessage());
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
+        }
+    }
+
+    public function assignDocumentPayments(): void
+    {
+        try {
+            $result = $this->service->assignDocumentPayments(
+                documentOrder: (int) $this->request->input('ordenDocumento', 0),
+                payments: $this->normalizePayments($this->request->input('pagos', []))
+            );
+
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
+        }
+    }
+
+    public function insertSaleProduct(): void
+    {
+        try {
+            $result = $this->service->insertProductSale(
+                productId: (string) $this->request->input('producto_enviado', ''),
+                quantity: (int) $this->request->input('cantidadVenta', 0),
+                documentOrder: (int) $this->request->input('documento', 0),
+                price: (array) $this->request->input('precioVenta', []),
+                validateExistence: (bool) $this->request->input('validarExistencia', true)
+            );
+
+            $this->sendLegacyPayload($result);
+        } catch (\Throwable $e) {
+            $this->sendLegacyError($e);
         }
     }
 
@@ -93,5 +126,45 @@ class VentasController
         }
 
         return is_array($payments) ? $payments : [];
+    }
+
+    private function sendLegacyPayload(array $payload): void
+    {
+        (new Response())
+            ->status(200)
+            ->json($payload)
+            ->send();
+    }
+
+    private function sendLegacyError(\Throwable $e): void
+    {
+        (new Response())
+            ->status(200)
+            ->json([
+                'error' => $e->getMessage(),
+                'msg' => $e->getMessage(),
+                'numdata' => 0,
+                'data' => [],
+            ])
+            ->send();
+    }
+
+    private function sendPurchaseLegacyError(\Throwable $e): void
+    {
+        $errorCode = (string) $e->getCode();
+        $httpStatus = $errorCode === '45000' ? 409 : (int) $errorCode;
+        if ($httpStatus < 400 || $httpStatus >= 500) {
+            $httpStatus = 200;
+        }
+
+        (new Response())
+            ->status($httpStatus)
+            ->json([
+                'error' => $e->getMessage(),
+                'msg' => $e->getMessage(),
+                'numdata' => 0,
+                'data' => [],
+            ])
+            ->send();
     }
 }

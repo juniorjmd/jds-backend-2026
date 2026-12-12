@@ -4,18 +4,17 @@ declare(strict_types=1);
 namespace App\Modules\Auth\Services;
 
 use App\Core\Http\Request;
+use App\Core\Tenancy\TenantContext;
 use App\Modules\Auth\AuthContext;
 use App\Modules\Auth\Repositories\AuthRepository;
 
 final class AuthService
 {
     public function __construct(
-        private ?AuthRepository $repository = null,
-        private ?AuthContext $authContext = null
-    ) {
-        $this->repository ??= new AuthRepository();
-        $this->authContext ??= new AuthContext($this->repository);
-    }
+        private AuthRepository $repository,
+        private AuthContext $authContext,
+        private TenantContext $tenantContext
+    ) {}
 
     public function login(Request $request): array
     {
@@ -34,7 +33,7 @@ final class AuthService
         }
 
         $passwordSha1 = sha1($password);
-        $llave = sha1($usuario . date('Ymdhms'));
+        $llave = bin2hex(random_bytes(20));
 
         $result = $this->repository->login($usuario, $passwordSha1, $llave);
 
@@ -137,6 +136,19 @@ final class AuthService
             ];
         }
 
+        $emailEnabled = filter_var(
+            $_ENV['PASSWORD_RESET_EMAIL_ENABLED'] ?? (($_ENV['APP_ENV'] ?? '') !== 'local'),
+            FILTER_VALIDATE_BOOLEAN
+        );
+        if (!$emailEnabled) {
+            return [
+                'success' => false,
+                'code' => 'PASSWORD_RESET_EMAIL_UNAVAILABLE',
+                'message' => 'El correo de recuperación no está disponible en este entorno. La contraseña no se cambió.',
+                'status' => 503,
+            ];
+        }
+
         $user = $this->repository->findUserByLogin($usuario);
 
         if ($user === null) {
@@ -159,28 +171,34 @@ final class AuthService
         }
 
         $newPassword = $this->generatePassword();
-        $updated = $this->repository->updatePassword(
-            (int) $user['ID'],
-            sha1($newPassword),
-            false
-        );
-
-        if ($updated === false) {
-            return [
-                'success' => false,
-                'code' => 'PASSWORD_RESET_FAILED',
-                'message' => 'No fue posible resetear la contraseña',
-                'status' => 500,
-            ];
+        if (!$this->repository->beginTransaction()) {
+            throw new \RuntimeException('No se pudo iniciar el restablecimiento de contraseña.');
         }
 
-        if (!$this->sendResetPasswordEmail($user, $newPassword)) {
-            return [
-                'success' => false,
-                'code' => 'PASSWORD_RESET_EMAIL_FAILED',
-                'message' => 'Error al enviar correo de notificacion',
-                'status' => 500,
-            ];
+        try {
+            if (!$this->repository->updatePassword((int) $user['ID'], sha1($newPassword), false)) {
+                return [
+                    'success' => false,
+                    'code' => 'PASSWORD_RESET_FAILED',
+                    'message' => 'No fue posible restablecer la contraseña.',
+                    'status' => 500,
+                ];
+            }
+
+            if (!$this->sendResetPasswordEmail($user, $newPassword)) {
+                return [
+                    'success' => false,
+                    'code' => 'PASSWORD_RESET_EMAIL_FAILED',
+                    'message' => 'No se pudo enviar el correo de recuperación. La contraseña no se cambió.',
+                    'status' => 503,
+                ];
+            }
+
+            if (!$this->repository->commitTransaction()) {
+                throw new \RuntimeException('No se pudo confirmar el restablecimiento de contraseña.');
+            }
+        } finally {
+            $this->repository->rollbackTransaction();
         }
 
         return [
@@ -198,7 +216,7 @@ final class AuthService
     public function setPassword(Request $request): array
     {
         $password = trim((string) $request->input('password', $request->input('pass', $request->input('_pass', ''))));
-        $userId = (int) $request->input('id_usuario', $request->input('_id_usuario', 0));
+        $requestedUserId = (int) $request->input('id_usuario', $request->input('_id_usuario', 0));
 
         if ($password === '') {
             return [
@@ -209,17 +227,13 @@ final class AuthService
             ];
         }
 
-        if ($userId <= 0) {
-            $context = $this->authContext->resolve($request);
-
-            if (($context['success'] ?? false) === false) {
-                return $context;
-            }
-
-            $userId = (int) ($context['full_user']['ID'] ?? 0);
+        $context = $this->authContext->resolve($request, false);
+        if (($context['success'] ?? false) === false) {
+            return $context;
         }
 
-        if ($userId <= 0) {
+        $authenticatedUserId = (int) ($context['full_user']['ID'] ?? 0);
+        if ($authenticatedUserId <= 0) {
             return [
                 'success' => false,
                 'code' => 'USER_NOT_FOUND',
@@ -228,6 +242,16 @@ final class AuthService
             ];
         }
 
+        if ($requestedUserId > 0 && $requestedUserId !== $authenticatedUserId) {
+            return [
+                'success' => false,
+                'code' => 'USER_PASSWORD_CHANGE_FORBIDDEN',
+                'message' => 'Solo puede cambiar su propia contraseña',
+                'status' => 403,
+            ];
+        }
+
+        $userId = $authenticatedUserId;
         $updated = $this->repository->updatePassword($userId, sha1($password), true);
 
         if ($updated === false) {
@@ -246,6 +270,49 @@ final class AuthService
             'status' => 200,
             'data' => [
                 'usuarioID' => $userId,
+            ],
+        ];
+    }
+
+    public function logout(Request $request): array
+    {
+        $context = $this->authContext->authenticateSession($request);
+        if (($context['success'] ?? false) === false) {
+            return $context;
+        }
+
+        $token = $context['token'];
+        $requestedToken = trim((string) $request->input(
+            'llaveSession',
+            $request->input('_llaveSession', $request->input('key_registro', ''))
+        ));
+        if ($requestedToken !== '' && !hash_equals($token, $requestedToken)) {
+            return [
+                'success' => false,
+                'code' => 'AUTHENTICATION_CONTEXT_MISMATCH',
+                'message' => 'La llave de cierre no coincide con la sesión autenticada',
+                'status' => 401,
+            ];
+        }
+
+        $updated = $this->repository->invalidateSessionByToken($token);
+        if ($updated === false) {
+            return [
+                'success' => false,
+                'code' => 'LOGOUT_FAILED',
+                'message' => 'No fue posible cerrar la sesión',
+                'status' => 500,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'code' => 'LOGOUT_OK',
+            'message' => 'Sesión cerrada correctamente',
+            'status' => 200,
+            'data' => [
+                'key_registro' => $token,
+                'session_status' => 'I',
             ],
         ];
     }
@@ -327,7 +394,7 @@ final class AuthService
         $loginUrl = $frontUrl !== '' ? $frontUrl . '/login' : '/login';
         $name = (string) ($user['nombreCompleto'] ?? '');
         $login = (string) ($user['Login'] ?? '');
-        $subject = 'Bienvenido a JDS - sofdla.com.co';
+        $subject = 'Bienvenido a JDS - sofdla.net';
         $message = '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Reset password</title></head><body>'
             . '<p>Hola ' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . ',</p>'
             . '<p>Tu cuenta fue actualizada exitosamente.</p>'
@@ -337,14 +404,19 @@ final class AuthService
             . '<p><a href="' . htmlspecialchars($loginUrl, ENT_QUOTES, 'UTF-8') . '">Iniciar sesión</a></p>'
             . '</body></html>';
 
-        $mailFrom = (string) ($_ENV['MAIL_FROM'] ?? 'j.dominguez@sofdla.com.co');
+        $mailFrom = (string) ($_ENV['MAIL_FROM'] ?? 'j.dominguez@sofdla.net');
         $headers = "From: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "Reply-To: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "CC: " . strip_tags($mailFrom) . "\r\n";
         $headers .= "MIME-Version: 1.0\r\n";
         $headers .= "Content-Type: text/html; charset=UTF-8\r\n";
 
-        return mail($to, $subject, $message, $headers);
+        set_error_handler(static fn (): bool => true, E_WARNING);
+        try {
+            return mail($to, $subject, $message, $headers);
+        } finally {
+            restore_error_handler();
+        }
     }
 
     private function splitArrayDir(mixed $value): array

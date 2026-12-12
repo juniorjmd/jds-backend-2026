@@ -4,38 +4,149 @@ declare(strict_types=1);
 namespace App\Modules\Ventas\Services;
 
 use App\Core\Http\Request;
+use App\Modules\Compras\Support\PurchaseContentCanonicalizer;
+use App\Modules\Ventas\Repositories\VentasRepository;
 
 class VentasService
 {
-    private Request $request;
-    private $authContext;
+    public function __construct(
+        private Request $request,
+        private $authContext,
+        private VentasRepository $repository
+    ) {
+    }
 
-    public function __construct(Request $request, $authContext)
+    public function assignDocumentPayments(int $documentOrder, array $payments): array
     {
-        $this->request = $request;
-        $this->authContext = $authContext;
+        $this->ensureAuthenticated();
+        $this->validateDocumentOrder($documentOrder);
+        $summary = $this->replacePayments($documentOrder, $payments);
+
+        return [
+            'error' => 'ok',
+            'numdata' => 1,
+            'data' => [
+                'documentoFinal' => [
+                    'orden' => $documentOrder,
+                    'pagosRegistrados' => $summary['count'],
+                    'valorTotalPagado' => $summary['total'],
+                ],
+            ],
+        ];
     }
 
     public function assignPurchaseCreditPayments(
         int $documentOrder,
         array $payments,
         int $installments = 1,
-        int $installmentDays = 30
+        int $installmentDays = 30,
+        string $requestId = ''
     ): array {
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
         $summary = $this->summarizePayments($payments);
 
-        return [
-            'orden_documento' => $documentOrder,
-            'tipo_operacion' => 'compra_credito',
-            'pagos_registrados' => $summary['count'],
-            'valor_total_pagado' => $summary['total'],
-            'num_cuotas' => $installments,
-            'num_dias_cuotas' => $installmentDays,
-            'estado' => 'PAGOS_ASIGNADOS',
-            'fecha_actualizacion' => date('Y-m-d H:i:s'),
-        ];
+        $repository = $this->repository();
+        $repository->beginTransaction();
+
+        try {
+            $documentLocked = $repository->lockDocumentForUpdate($documentOrder);
+            if ($documentLocked === null) {
+                throw new \RuntimeException('El documento enviado no existe', 404);
+            }
+
+            $payload = $repository->getPurchaseIdempotencyPayload($documentOrder);
+            $contentHash = PurchaseContentCanonicalizer::hash(
+                $payload['document'] ?? [],
+                $payload['lines'] ?? [],
+                $payments
+            );
+            $requestId = $this->normalizeRequestId($requestId);
+            $authResult = $this->authContext->resolve($this->request);
+            $userId = (int) ($authResult['compact_user']['id'] ?? $authResult['user_id'] ?? 0);
+
+            $existingByRequest = $repository->getPurchaseApplicationByRequestId($requestId);
+            if ($existingByRequest !== null) {
+                if ((int) ($existingByRequest['id_documento'] ?? 0) !== $documentOrder
+                    || (string) ($existingByRequest['content_hash'] ?? '') !== $contentHash) {
+                    throw new \RuntimeException('El request_id ya fue usado con otro documento o contenido', 409);
+                }
+                if (($existingByRequest['estado'] ?? '') === 'APLICADA') {
+                    $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+                    $repository->commitTransaction();
+                    return $this->buildLegacyDocumentResponse($documentoFinal, [
+                        'orden_documento' => $documentOrder,
+                        'tipo_operacion' => 'compra_credito',
+                        'pagos_registrados' => $summary['count'],
+                        'valor_total_pagado' => $summary['total'],
+                        'num_cuotas' => $installments,
+                        'num_dias_cuotas' => $installmentDays,
+                        'request_id' => $requestId,
+                        'content_hash' => $contentHash,
+                        'idempotente' => true,
+                    ]);
+                }
+                if (($existingByRequest['estado'] ?? '') === 'REVERSADA') {
+                    throw new \RuntimeException('La solicitud fue reversada; inicie una revisión nueva', 409);
+                }
+            }
+
+            $existingByDocument = $repository->getPurchaseApplication($documentOrder);
+            if ($existingByDocument !== null
+                && ($existingByDocument['estado'] ?? '') === 'APLICADA') {
+                if ((string) ($existingByDocument['content_hash'] ?? '') !== $contentHash) {
+                    throw new \RuntimeException('La compra ya fue aplicada con contenido distinto', 409);
+                }
+                $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+                $repository->commitTransaction();
+                return $this->buildLegacyDocumentResponse($documentoFinal, [
+                    'orden_documento' => $documentOrder,
+                    'tipo_operacion' => 'compra_credito',
+                    'pagos_registrados' => $summary['count'],
+                    'valor_total_pagado' => $summary['total'],
+                    'num_cuotas' => $installments,
+                    'num_dias_cuotas' => $installmentDays,
+                    'request_id' => $requestId,
+                    'content_hash' => $contentHash,
+                    'idempotente' => true,
+                ]);
+            }
+
+            $repository->replaceDocumentPayments($documentOrder, $payments);
+            $repository->setPurchaseApplicationContext(
+                $documentOrder,
+                $requestId,
+                $contentHash,
+                1,
+                $userId
+            );
+
+            $repository->updatePurchaseCreditDocument($documentOrder);
+            $document = $this->requireDocumentRow($documentOrder);
+            $repository->insertAccountDocumentFromBase(
+                $document,
+                'comprobante_cuentas_por_pagar',
+                'cuenta por pagar desde factura de compra',
+                $installments,
+                $installmentDays
+            );
+            $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+            $repository->commitTransaction();
+
+            return $this->buildLegacyDocumentResponse($documentoFinal, [
+                'orden_documento' => $documentOrder,
+                'tipo_operacion' => 'compra_credito',
+                'pagos_registrados' => $summary['count'],
+                'valor_total_pagado' => $summary['total'],
+                'num_cuotas' => $installments,
+                'num_dias_cuotas' => $installmentDays,
+                'request_id' => $requestId,
+                'content_hash' => $contentHash,
+            ]);
+        } catch (\Throwable $e) {
+            $repository->rollBackTransaction();
+            throw $e;
+        }
     }
 
     public function updatePurchaseCreditPayments(
@@ -46,26 +157,89 @@ class VentasService
         string $externalInvoice = '',
         int $supplierId = 0,
         int $establishmentId = 0,
-        string $date = ''
+        string $date = '',
+        string $requestId = ''
     ): array {
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
         $summary = $this->summarizePayments($payments);
 
-        return [
-            'orden_documento' => $documentOrder,
-            'tipo_operacion' => 'compra_credito_edicion',
-            'pagos_registrados' => $summary['count'],
-            'valor_total_pagado' => $summary['total'],
-            'num_cuotas' => $installments,
-            'num_dias_cuotas' => $installmentDays,
-            'factura_externa' => $externalInvoice,
-            'proveedor' => $supplierId,
-            'establecimiento' => $establishmentId,
-            'fecha_documento' => $date,
-            'estado' => 'PAGOS_ACTUALIZADOS',
-            'fecha_actualizacion' => date('Y-m-d H:i:s'),
-        ];
+        $repository = $this->repository();
+        $repository->beginTransaction();
+
+        try {
+            $documentLocked = $repository->lockDocumentForUpdate($documentOrder);
+            if ($documentLocked === null) {
+                throw new \RuntimeException('El documento enviado no existe', 404);
+            }
+
+            $application = $repository->getPurchaseApplication($documentOrder);
+            if ($application !== null && ($application['estado'] ?? '') === 'APLICADA') {
+                throw new \RuntimeException(
+                    'La compra ya fue aplicada. La edición requiere una reversión y reaplicación autorizada.',
+                    409
+                );
+            }
+
+            $repository->replaceDocumentPayments($documentOrder, $payments);
+            $repository->updateEditedPurchaseCreditDocument(
+                $documentOrder,
+                $externalInvoice,
+                $supplierId,
+                $establishmentId,
+                $date
+            );
+
+            $document = $this->requireDocumentRow($documentOrder);
+            $linkedDocument = $repository->findLinkedPurchaseAccountDocument((string) ($document['idDocumentoFinal'] ?? ''));
+            if ($linkedDocument !== null) {
+                $repository->updateLinkedPurchaseAccountDocument(
+                    (int) $linkedDocument['orden'],
+                    $document,
+                    $documentOrder,
+                    $installments,
+                    $installmentDays
+                );
+            }
+
+            $creditMovement = $repository->findCreditMovementByInvoice($documentOrder);
+            if ($creditMovement !== null) {
+                $repository->updatePurchaseCreditMovement(
+                    (int) $creditMovement['id'],
+                    $document,
+                    $documentOrder,
+                    $installments,
+                    $installmentDays
+                );
+
+                foreach ($repository->getCreditMovementAbonos((int) $creditMovement['id']) as $abono) {
+                    $repository->redistributeCreditAbono(
+                        (float) ($abono['totalAbonos'] ?? 0),
+                        (int) $creditMovement['id'],
+                        (string) ($abono['fecha_creacion'] ?? date('Y-m-d H:i:s'))
+                    );
+                }
+            }
+
+            $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+            $repository->commitTransaction();
+
+            return $this->buildLegacyDocumentResponse($documentoFinal, [
+                'orden_documento' => $documentOrder,
+                'tipo_operacion' => 'compra_credito_edicion',
+                'pagos_registrados' => $summary['count'],
+                'valor_total_pagado' => $summary['total'],
+                'num_cuotas' => $installments,
+                'num_dias_cuotas' => $installmentDays,
+                'factura_externa' => $externalInvoice,
+                'proveedor' => $supplierId,
+                'establecimiento' => $establishmentId,
+                'fecha_documento' => $date,
+            ]);
+        } catch (\Throwable $e) {
+            $repository->rollBackTransaction();
+            throw $e;
+        }
     }
 
     public function assignSalesCreditPayments(
@@ -77,35 +251,134 @@ class VentasService
     ): array {
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
-        $summary = $this->summarizePayments($payments);
+        $summary = $this->replacePayments($documentOrder, $payments);
 
-        return [
-            'orden_documento' => $documentOrder,
-            'tipo_operacion' => $remision ? 'remision_credito' : 'venta_credito',
-            'pagos_registrados' => $summary['count'],
-            'valor_total_pagado' => $summary['total'],
-            'num_cuotas' => $installments,
-            'num_dias_cuotas' => $installmentDays,
-            'remision' => $remision,
-            'estado' => 'PAGOS_ASIGNADOS',
-            'fecha_actualizacion' => date('Y-m-d H:i:s'),
-        ];
+        $repository = $this->repository();
+        $repository->beginTransaction();
+
+        try {
+            $repository->updateSalesCreditDocument(
+                $documentOrder,
+                $remision ? 'remision_cuentas_por_cobrar' : 'cuentas_por_cobrar'
+            );
+            $this->assertProcedureSuccess($repository->closeDocumentPayments($documentOrder), 'actualizaCierresPagos');
+
+            $document = $this->requireDocumentRow($documentOrder);
+            $repository->insertAccountDocumentFromBase(
+                $document,
+                'comprobante_cuentas_por_cobrar',
+                $remision ? 'cuenta por cobrar desde remision' : 'cuenta por cobrar desde factura',
+                $installments,
+                $installmentDays
+            );
+            $documentoFinal = $this->fetchDocumentObject($documentOrder);
+            $repository->commitTransaction();
+
+            return $this->buildLegacyDocumentResponse($documentoFinal, [
+                'orden_documento' => $documentOrder,
+                'tipo_operacion' => $remision ? 'remision_credito' : 'venta_credito',
+                'pagos_registrados' => $summary['count'],
+                'valor_total_pagado' => $summary['total'],
+                'num_cuotas' => $installments,
+                'num_dias_cuotas' => $installmentDays,
+                'remision' => $remision,
+            ]);
+        } catch (\Throwable $e) {
+            $repository->rollBackTransaction();
+            throw $e;
+        }
     }
 
-    public function assignCreditInstallmentPayment(int $documentOrder, array $payments): array
+    public function insertProductSale(
+        string $productId,
+        int $quantity,
+        int $documentOrder,
+        array $price,
+        bool $validateExistence = true
+    ): array
     {
-        $this->ensureAuthenticated();
-        $this->validateDocumentOrder($documentOrder);
-        $summary = $this->summarizePayments($payments);
+        $userId = $this->requireAuthenticatedUserId();
 
-        return [
-            'orden_documento' => $documentOrder,
-            'tipo_operacion' => 'abono_credito',
-            'pagos_registrados' => $summary['count'],
-            'valor_total_pagado' => $summary['total'],
-            'estado' => 'ABONO_REGISTRADO',
-            'fecha_actualizacion' => date('Y-m-d H:i:s'),
-        ];
+        if ($quantity <= 0) {
+            throw new \RuntimeException('Error en la cantidad del producto a facturar !!!', 422);
+        }
+
+        $repository = $this->repository();
+        $repository->beginTransaction();
+
+        try {
+            $document = $repository->getSaleDocumentView($documentOrder);
+            if ($document === null) {
+                throw new \RuntimeException('El documento enviado no existe!!!', 404);
+            }
+
+            $warehouseId = (int) ($document['idBodegaStock'] ?? 0);
+            $this->assertAuthorizedWarehouse($userId, $warehouseId);
+            if (!$repository->lockActiveWarehouse($warehouseId)) {
+                throw new \RuntimeException('La bodega del documento no existe o no esta activa', 404);
+            }
+
+            $product = $repository->getActiveProductForUpdate($productId);
+            if ($product === null) {
+                throw new \RuntimeException('El producto enviado no existe o esta inactivo', 404);
+            }
+
+            $isPhysicalProduct = (string) ($product['tipo_producto'] ?? '') !== '2';
+            $existence = $isPhysicalProduct
+                ? $repository->getProductExistence($productId, $warehouseId)
+                : null;
+            if ($isPhysicalProduct && $existence === null) {
+                throw new \RuntimeException('El Producto enviado no posee existencia en la bodega seleccionada!!!', 404);
+            }
+
+            $currentStock = (int) ($existence['cant_actual'] ?? 0);
+            if ($isPhysicalProduct && $validateExistence && $quantity > $currentStock) {
+                throw new \RuntimeException('la cantidad a ingresar es superios a la existencia del producto en la bodega seleccionada', 422);
+            }
+
+            if ($isPhysicalProduct && !$repository->updateProductExistence((int) $existence['id'], $quantity)) {
+                throw new \RuntimeException('Existencias insuficientes para la venta', 422);
+            }
+
+            $linePayload = [
+                'orden' => (int) $document['orden'],
+                'tipoDocumento' => (int) ($document['tipoDocumentoFinal'] ?? 0),
+                'idDocumento' => (int) $document['orden'],
+                'idProducto' => (string) $product['id'],
+                'nombreProducto' => (string) ($product['nombre'] ?? ''),
+                'presioVenta' => (float) ($price['precio_con_iva'] ?? 0),
+                'porcent_iva' => (float) ($product['porcent_iva'] ?? 0),
+                'presioSinIVa' => (float) ($price['precio_antes_de_iva'] ?? 0),
+                'IVA' => (float) ($price['valor_iva'] ?? 0),
+                'cantidadVendida' => $quantity,
+                'valorTotal' => (float) ($price['precio_con_iva'] ?? 0) * $quantity,
+                'usuario' => $userId,
+                'cant_real_descontada' => $isPhysicalProduct ? $quantity : 0,
+                'id_existencia' => $existence['id'] ?? null,
+            ];
+
+            $line = $repository->getDocumentLine($documentOrder, $productId);
+            if ($line === null) {
+                $repository->insertDocumentLine($linePayload);
+            } else {
+                $repository->updateDocumentLine((int) $line['id'], $linePayload);
+            }
+
+            $repository->commitTransaction();
+
+            return [
+                'error' => 'ok',
+                'numdata' => 1,
+                'data' => [
+                    'ordenDocumento' => $documentOrder,
+                    'idProducto' => $productId,
+                    'cantidadIngresada' => $quantity,
+                ],
+            ];
+        } catch (\Throwable $e) {
+            $repository->rollBackTransaction();
+            throw $e;
+        }
     }
 
     private function ensureAuthenticated(): void
@@ -113,21 +386,59 @@ class VentasService
         $authResult = $this->authContext->resolve($this->request);
 
         if (!($authResult['success'] ?? false)) {
-            throw new \Exception('Usuario no autenticado');
+            throw new \RuntimeException('Usuario no autenticado', 401);
         }
+    }
+
+    private function assertAuthorizedWarehouse(
+        int $userId,
+        int $warehouseId
+    ): void
+    {
+        if ($userId <= 0 || $warehouseId <= 0) {
+            throw new \RuntimeException('No tiene acceso a la bodega del documento', 403);
+        }
+
+        foreach ($this->authContext->getUserSalesWarehouseScopes($userId) as $scope) {
+            if ((int) ($scope['idBodega'] ?? 0) === $warehouseId) {
+                return;
+            }
+        }
+
+        throw new \RuntimeException('No tiene acceso a la bodega del documento', 403);
+    }
+
+    public function assignCreditInstallmentPayment(int $documentOrder, array $payments): array
+    {
+        $this->ensureAuthenticated();
+        $this->validateDocumentOrder($documentOrder);
+        $summary = $this->replacePayments($documentOrder, $payments);
+
+        return [
+            'error' => 'ok',
+            'numdata' => 1,
+            'data' => [
+                'documentoFinal' => [
+                    'orden' => $documentOrder,
+                    'pagosRegistrados' => $summary['count'],
+                    'valorTotalPagado' => $summary['total'],
+                    'tipoOperacion' => 'abono_credito',
+                ],
+            ],
+        ];
     }
 
     private function validateDocumentOrder(int $documentOrder): void
     {
         if ($documentOrder <= 0) {
-            throw new \Exception('Orden de documento inválida');
+            throw new \RuntimeException('Orden de documento inválida', 422);
         }
     }
 
     private function summarizePayments(array $payments): array
     {
         if ($payments === []) {
-            throw new \Exception('Debe enviar al menos un pago');
+            throw new \RuntimeException('Debe enviar al menos un pago', 422);
         }
 
         $count = 0;
@@ -148,12 +459,98 @@ class VentasService
         }
 
         if ($count === 0) {
-            throw new \Exception('Debe enviar pagos con valor mayor a cero');
+            throw new \RuntimeException('Debe enviar pagos con valor mayor a cero', 422);
         }
 
         return [
             'count' => $count,
             'total' => round($total, 2),
         ];
+    }
+
+    private function replacePayments(int $documentOrder, array $payments): array
+    {
+        $summary = $this->summarizePayments($payments);
+        $this->repository()->replaceDocumentPayments($documentOrder, $payments);
+
+        return $summary;
+    }
+
+    private function normalizeRequestId(string $requestId): string
+    {
+        $requestId = trim($requestId);
+        if ($requestId === '') {
+            $requestId = bin2hex(random_bytes(16));
+        }
+        if (strlen($requestId) > 128) {
+            throw new \RuntimeException('El identificador de solicitud excede 128 caracteres', 422);
+        }
+        return $requestId;
+    }
+
+    private function buildLegacyDocumentResponse(array $documentoFinal, array $summary): array
+    {
+        $documentoFinal['resumen'] = $summary;
+
+        return [
+            'error' => 'ok',
+            'numdata' => 1,
+            'data' => [
+                'documentoFinal' => $documentoFinal,
+            ],
+        ];
+    }
+
+    private function requireAuthenticatedUserId(): int
+    {
+        $this->ensureAuthenticated();
+        $authResult = $this->authContext->resolve($this->request);
+        $userId = (int) ($authResult['compact_user']['id'] ?? $authResult['user_id'] ?? 0);
+
+        if ($userId <= 0) {
+            throw new \RuntimeException('Usuario no autenticado', 401);
+        }
+
+        return $userId;
+    }
+
+    private function fetchDocumentObject(int $documentOrder, bool $purchase = false): array
+    {
+        $row = $this->repository()->getDocumentObjectRow($documentOrder, $purchase);
+        if ($row === null) {
+            throw new \RuntimeException('Error al obtener los datos del documento enviado !!!', 404);
+        }
+
+        $decoded = json_decode((string) ($row['objeto'] ?? ''), true);
+        if (!is_array($decoded)) {
+            throw new \RuntimeException('Error al decodificar el documento final', 500);
+        }
+
+        return $decoded;
+    }
+
+    private function requireDocumentRow(int $documentOrder): array
+    {
+        $document = $this->repository()->getDocumentRow($documentOrder);
+        if ($document === null) {
+            throw new \RuntimeException('El documento enviado no existe!!!', 404);
+        }
+
+        return $document;
+    }
+
+    private function assertProcedureSuccess(array $rows, string $procedureName): void
+    {
+        $firstRow = $rows[0] ?? null;
+        $result = (int) ($firstRow['_result'] ?? 0);
+        if ($result !== 100) {
+            $message = (string) ($firstRow['msg'] ?? "Error al ejecutar {$procedureName}");
+            throw new \RuntimeException($message, 400);
+        }
+    }
+
+    private function repository(): VentasRepository
+    {
+        return $this->repository;
     }
 }
