@@ -149,7 +149,7 @@ function buildSeed(PDO $db,string $password,array $historical): array {
     qaRequire((int)$chosen['estado']===$active,'Selected profile is not active');
     $permissions=seedCatalog($db,'perfil_recurso','id_recurso estado','id_perfil=? AND estado=?',[(int)$selected,(string)$active]);
     qaRequire(count($permissions)>0,'Selected profile has no active permissions');
-    $branch=['id_suc'=>1,'nombre_suc'=>'SOFDLA QA UX','nom_database'=>TARGET,'tel1'=>'','tel2'=>'','dir'=>'QA','mail'=>'qa@example.invalid','ciudad'=>'QA','descripcion'=>'Synthetic QA','logo'=>'assets/img/jds_ico.png'];
+    $branch=['id_suc'=>1,'nombre_suc'=>'SOFDLA QA UX','nom_database'=>TARGET,'tel1'=>'','tel2'=>'','dir'=>'QA','mail'=>'qa@example.invalid','ciudad'=>'QA','descripcion'=>sha1('JDS_SUCURSAL_PRINCIPAL'),'logo'=>'assets/img/jds_ico.png'];
     foreach (['inventario','salidas','entradas','ventas','salidasimplicito','entradasimplicito','ventasimplicito','entradastemp','salidastemp','ventastemp'] as $column) $branch[$column]='';
     $seed[]=['sucursales',$branch];
     $seed[]=['mst_per_clientes',['id'=>1,'tipoIdentificacion'=>$cedula,'numIdentificacion'=>'QA-UX-0001','nombre'=>'QA','apellido'=>'UX','estado'=>$active,'email'=>'qa@example.invalid']];
@@ -260,7 +260,7 @@ function run(array $argv): void {
         qaRequire($actual===$source,'Postflight object inventory differs');
         qaRequire((int)value($db,"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE' AND ENGINE<>'InnoDB'",[TARGET])===0,'Non-InnoDB table');
         $runtime=db($user,(string)($_ENV['TENANT_UX_DB_PASSWORD']??''),TARGET);runtimeGrants($runtime);
-        qaRequire((string)value($runtime,'SELECT nombre_suc FROM vw_sucursales LIMIT 1')==='SOFDLA QA UX','Runtime branch view failed');
+        qaRequire((string)value($runtime,'SELECT nombre_suc FROM vw_sucursales WHERE descripcion=?',[sha1('JDS_SUCURSAL_PRINCIPAL')])==='SOFDLA QA UX','Runtime branch view failed');
         $login=$runtime->prepare('CALL sp_login(?,?,?)');$token=bin2hex(random_bytes(20));
         $login->execute(['qa_ux_admin',sha1($qaPass),$token]);$result=$login->fetch();$login->closeCursor();
         qaRequire((string)($result['_result']??'')==='100','Synthetic login failed');
