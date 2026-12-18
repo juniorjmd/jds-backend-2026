@@ -3,6 +3,7 @@
 param(
     [string]$CompiledDirectory,
     [string]$ManifestSha256,
+    [string]$HistoricalDump,
     [string]$DocsRoot = (Join-Path $PSScriptRoot '..\..\..\..\jds-docs'),
     [string]$Php = 'php',
     [string]$DbaUser = 'root'
@@ -21,6 +22,18 @@ if (-not $CompiledDirectory) {
 $CompiledDirectory = (Resolve-Path -LiteralPath $CompiledDirectory).Path
 $actual = (Get-FileHash -LiteralPath (Join-Path $CompiledDirectory 'manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -cne $ManifestSha256.ToLowerInvariant()) { throw 'Manifest hash mismatch.' }
+if (-not $HistoricalDump) {
+    $privateRoot = Join-Path $PSScriptRoot '..\..\..\..\respaldos-privados'
+    $HistoricalDump = Join-Path $privateRoot 'jds-docs\miscelaneo\exportes\backend\dumps\jds_carwash_20260410_202826.sql'
+}
+$HistoricalDump = (Resolve-Path -LiteralPath $HistoricalDump).Path
+$expectedDump = 'b95c15fcd03451c0d7c0126f01ac8e441925943ba75b5f72706fdc7865b8f210'
+if ((Get-FileHash -LiteralPath $HistoricalDump -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedDump) {
+    throw 'Historical backup SHA256 mismatch; no database changes.'
+}
+Write-Host 'Historical backup SHA256 verified.'
+& $Php (Join-Path $PSScriptRoot 'test-qa-historical-catalog.php')
+if ($LASTEXITCODE -ne 0) { throw 'Historical catalog regression failed; no database changes.' }
 & $Php -l (Join-Path $PSScriptRoot 'install-qa-local.php')
 if ($LASTEXITCODE -ne 0) { throw 'PHP installer syntax check failed.' }
 
@@ -44,7 +57,7 @@ try {
     [Environment]::SetEnvironmentVariable('JDS_QA_DBA_PASSWORD', $dbaPlain, 'Process')
     $dbaPlain = $null
     $env:JDS_QA_LOGIN_PASSWORD = Convert-LocalSecret $qaSecret
-    & $Php (Join-Path $PSScriptRoot 'install-qa-local.php') $CompiledDirectory $actual
+    & $Php (Join-Path $PSScriptRoot 'install-qa-local.php') $CompiledDirectory $actual $HistoricalDump
     if ($LASTEXITCODE -ne 0) { throw "QA installation stopped (exit $LASTEXITCODE). Do not retry after partial DDL; preserve target and inspect error." }
 } finally {
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name,$previous[$name],'Process') }
