@@ -1,10 +1,37 @@
 <?php
 declare(strict_types=1);
 // BD-03 offline compiler. Never connects to MariaDB or executes SQL.
-// Usage: php compile.php reference.json prior-reference.json inventory.json output-directory
-if (PHP_SAPI !== 'cli' || !in_array($argc, [5,7,9], true)) { exit(2); }
+// Usage: php compile.php reference.json prior-reference.json inventory.json output-directory [supplement.json sha256 ...] [--target-config target.json]
+if (PHP_SAPI !== 'cli') { exit(2); }
+$targetConfigPath = null;
+if ($argc >= 7 && $argv[$argc - 2] === '--target-config') {
+    $targetConfigPath = $argv[$argc - 1];
+    $argc -= 2; // Preserve the original positional supplement contract.
+}
+if (!in_array($argc, [5,7,9], true)) { exit(2); }
 function requireCondition(bool $ok, string $message): void {
     if (!$ok) { throw new RuntimeException($message); }
+}
+// Explicit configuration selects a QA destination; it never grants installation approval.
+function readCompileTarget(string $path): array {
+    requireCondition(is_file($path) && is_readable($path), 'Target config unavailable');
+    $raw = file_get_contents($path);
+    requireCondition($raw !== false, 'Target config unavailable');
+    $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    requireCondition(is_array($data), 'Invalid target config');
+    // The existing installation policy is also a valid independent config.
+    if (isset($data['target']) && is_array($data['target'])) {
+        $data = $data['target'];
+        if (array_key_exists('server', $data) && !array_key_exists('host', $data)) {
+            $data['host'] = $data['server'];
+            unset($data['server']);
+        }
+    }
+    $keys = ['host','database','tenant','port','version'];
+    requireCondition(count($data) === count($keys) && !array_diff($keys, array_keys($data)), 'Invalid target config fields');
+    $target = [];
+    foreach ($keys as $key) { $target[$key] = $data[$key]; }
+    return $target;
 }
 function loadReference(string $path, string $gitBlob, ?string $sha256 = null): array {
     $raw = file_get_contents($path);
@@ -166,6 +193,19 @@ try {
         }
     } while ($progress);
     $target = $inventory['target'] ?? $ref['target'] ?? null;
+    if ($targetConfigPath !== null) {
+        $configured = readCompileTarget($targetConfigPath);
+        $policyTarget = readCompileTarget(__DIR__.'/installation-policy.json');
+        requireCondition($configured === $policyTarget, 'Target config differs from authorized QA policy');
+        foreach ([$inventory['target'] ?? null, $ref['target'] ?? null] as $embedded) {
+            if ($embedded === null) { continue; }
+            requireCondition(is_array($embedded) && count($embedded) === count($configured), 'Conflicting embedded target');
+            foreach ($configured as $key => $value) {
+                requireCondition(array_key_exists($key, $embedded) && $embedded[$key] === $value, 'Conflicting embedded target');
+            }
+        }
+        $target = $configured;
+    }
     requireCondition(is_array($target) && isset($target['host'],$target['database'],$target['tenant'],$target['port'],$target['version']), 'Authorized target is required');
     requireCondition(is_string($target['host']) && in_array($target['host'], ['localhost','127.0.0.1'], true), 'Unauthorized target host');
     requireCondition(is_string($target['database']) && preg_match('/^[A-Za-z0-9_]+$/D', $target['database']) === 1, 'Invalid target database');
