@@ -3,6 +3,7 @@ declare(strict_types=1);
 // Local QA bootstrap only. Not the signed BD-03 release installer.
 // Requires an empty UX schema, explicit local DBA confirmation and isolated runtime credentials.
 if (PHP_SAPI !== 'cli') { exit(2); }
+require_once __DIR__.'/qa-historical-catalog.php';
 const SOURCE = 'jds_carwash_test';
 const TARGET = 'jds_carwash_ux';
 const HOST = '127.0.0.1';
@@ -103,7 +104,7 @@ function insertRow(PDO $db,string $table,array $row): void {
     $stmt->execute(array_values($row));
 }
 function addSeed(array &$seed,string $table,array $data): void { foreach($data as $r)$seed[]=[$table,$r]; }
-function buildSeed(PDO $db,string $password): array {
+function buildSeed(PDO $db,string $password,array $historical): array {
     $seed=[];
     $status=seedCatalog($db,'estado_registro','id estado nombre_estado',"estado IN ('A','I')");
     qaRequire(count($status)===2&&count(array_unique(array_column($status,'estado')))===2,'Missing or duplicated A/I status');
@@ -113,21 +114,25 @@ function buildSeed(PDO $db,string $password): array {
     foreach ([
         'recurso_tipo'=>'idtipoRecurso nombre_recurso',
         'recurso'=>'id tipo_recurso nombre_recurso estado img padreId display_nombre',
-        'recurso_direcciones'=>'id id_recurso direccion',
-        'mst_per_clientes_tipos_id'=>'id name description display_name l10n_co_document_code',
-        'tipos_de_documentos'=>'id nombre estado prefijoAux'
+        'recurso_direcciones'=>'id id_recurso direccion'
     ] as $table=>$cols) {
         $data=seedCatalog($db,$table,$cols);
-        if (in_array($table,['recurso_tipo','recurso','mst_per_clientes_tipos_id','tipos_de_documentos'],true)) qaRequire(count($data)>0,'Empty technical catalog: '.$table);
+        if (in_array($table,['recurso_tipo','recurso'],true)) qaRequire(count($data)>0,'Empty technical catalog: '.$table);
         addSeed($seed,$table,$data);
     }
-    $params=seedCatalog($db,'parametros','idparametros cod_parametro descripcion tip_parametro par_numerico par_string par_id par_boolean nombreTabla columnaDescripcion columnaId',"cod_parametro IN ('ID_TIPO_ID_CEDULA','ID_TIPO_ID_NIT')");
-    qaRequire(count($params)===2,'Identification parameter mappings missing from source');
+    // Keep the two catalogs and their mappings together from the same verified historical snapshot.
+    foreach(['mst_per_clientes_tipos_id','tipos_de_documentos'] as $table){
+        echo 'HISTORICAL QA CATALOG: '.$table.' rows='.count($historical[$table]).PHP_EOL;
+        addSeed($seed,$table,$historical[$table]);
+    }
+    $params=$historical['parametros'];
+    echo 'HISTORICAL QA PARAMETERS: '.count($params).PHP_EOL;
+    foreach($params as $p)echo $p['cod_parametro'].' -> identification ID '.$p['par_id'].PHP_EOL;
+    qaRequire(input('Type APPROVE QA CATALOG to authorize these historical mappings for local QA only: ')==='APPROVE QA CATALOG','Historical QA mapping not authorized');
     $idTypes=array_column(array_map(fn($r)=>$r[1],array_filter($seed,fn($r)=>$r[0]==='mst_per_clientes_tipos_id')),'id');
     $cedula=null;
     foreach ($params as $p) {
         $id=(int)($p['par_id']??0);
-        if ($id<=0) $id=(int)($p['par_numerico']??0);
         qaRequire($id>0&&in_array($id,array_map('intval',$idTypes),true),'Identification mapping invalid: '.$p['cod_parametro']);
         if ($p['cod_parametro']==='ID_TIPO_ID_CEDULA') $cedula=$id;
     }
@@ -148,7 +153,7 @@ function buildSeed(PDO $db,string $password): array {
     foreach (['inventario','salidas','entradas','ventas','salidasimplicito','entradasimplicito','ventasimplicito','entradastemp','salidastemp','ventastemp'] as $column) $branch[$column]='';
     $seed[]=['sucursales',$branch];
     $seed[]=['mst_per_clientes',['id'=>1,'tipoIdentificacion'=>$cedula,'numIdentificacion'=>'QA-UX-0001','nombre'=>'QA','apellido'=>'UX','estado'=>$active,'email'=>'qa@example.invalid']];
-    $person=['orden'=>1,'id'=>1,'name'=>'QA UX','display_name'=>'QA UX','company_type'=>'person','is_company'=>'false','email'=>'qa@example.invalid','mobile'=>'','phone'=>'','type'=>'contact','vat'=>'QA-UX-0001','lang'=>'es_CO','street'=>'','city'=>'QA','street2'=>'','zip'=>'','function'=>'','nombre_pais'=>'','nombre_estado'=>'','active'=>1,'l10n_latam_identification_type_id'=>$cedula];
+    $person=['orden'=>1,'id'=>1,'name'=>'QA UX','display_name'=>'QA UX','company_type'=>'person','is_company'=>'false','email'=>'qa@example.invalid','mobile'=>'','phone'=>'','type'=>'contact','vat'=>'QA-UX-0001','lang'=>'es_CO','street'=>'','city'=>'QA','street2'=>'','zip'=>'','function'=>'','title'=>'','nombre_pais'=>'','nombre_estado'=>'','active'=>1,'l10n_latam_identification_type_id'=>$cedula];
     $seed[]=['documentos_clientes',$person];
     $seed[]=['usuarios',['ID'=>1,'Login'=>'qa_ux_admin','estado'=>(string)$active,'usr_registro'=>1,'Fecha_Registro'=>date('Y-m-d H:i:s'),'pass'=>sha1($password),'idPersona'=>1,'Nombre1'=>'QA','Apellido1'=>'UX','change_pass'=>0]];
     $seed[]=['perfiles',['id'=>1,'Perf_Nombre'=>'QA UX','estado'=>$active]];
@@ -159,7 +164,8 @@ function buildSeed(PDO $db,string $password): array {
 }
 function showCounts(array $counts): void { foreach ($counts as $t=>$n) echo $t.': '.$n.PHP_EOL; }
 function run(array $argv): void {
-    qaRequire(count($argv)===3,'Usage: install-qa-local.php compiled-dir manifest-sha256');
+    qaRequire(count($argv)===4,'Usage: install-qa-local.php compiled-dir manifest-sha256 historical-dump');
+    $historical=loadTechnicalCatalog($argv[3]);
     $root=dirname(__DIR__,3);
     require $root.'/vendor/autoload.php';
     Dotenv\Dotenv::createImmutable($root)->load();
@@ -212,7 +218,7 @@ function run(array $argv): void {
             if($fallback)echo 'LOCAL SOURCE: '.$key.PHP_EOL;
         }
         $triggerOrder=rows($db,'SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE,ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? ORDER BY EVENT_OBJECT_TABLE,ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER',[SOURCE]);
-        $seed=buildSeed($db,$qaPass);
+        $seed=buildSeed($db,$qaPass,$historical);
         echo 'Source verified; target empty. Technical/synthetic seed rows: '.count($seed).PHP_EOL;
         showCounts(countTypes($source));
         echo 'QA bootstrap only. No production approval, no commercial rows; the signed BD-03 release remains blocked.'.PHP_EOL;
