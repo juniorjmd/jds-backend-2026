@@ -42,6 +42,8 @@ class VentasRepositoryStub extends VentasRepository
     public bool $stockUpdateSucceeds = true;
     public int $stockUpdateCalls = 0;
     public array $insertedLines = [];
+    public int $paymentReplacements = 0;
+    private array $edits = [];
 
     public function __construct(
         private array $documentRows = [],
@@ -60,7 +62,22 @@ class VentasRepositoryStub extends VentasRepository
     public function beginTransaction(): bool { return true; }
     public function commitTransaction(): bool { return true; }
     public function rollBackTransaction(): bool { return true; }
-    public function replaceDocumentPayments(int $documentOrder, array $payments): void {}
+    public function replaceDocumentPayments(int $documentOrder, array $payments): void
+    {
+        $this->paymentReplacements++;
+    }
+    public function claimPurchaseCreditEdit(string $requestKey, string $fingerprint): ?array
+    {
+        $this->edits[$requestKey] ??= ['fingerprint' => $fingerprint, 'response' => null];
+        if ($this->edits[$requestKey]['fingerprint'] !== $fingerprint) {
+            throw new \RuntimeException('Conflicto de request_id', 409);
+        }
+        return $this->edits[$requestKey]['response'];
+    }
+    public function savePurchaseCreditEditResponse(string $requestKey, array $response): void
+    {
+        $this->edits[$requestKey]['response'] = $response;
+    }
     public function lockDocumentForUpdate(int $documentOrder): ?array
     {
         return $this->documentRows[$documentOrder] ?? null;
@@ -241,10 +258,7 @@ class VentasServiceTest
         echo "TEST 4: updatePurchaseCreditPayments keeps edited purchase credit aligned... ";
 
         try {
-            $service = new VentasService(
-                new Request('POST', [], [], [], []),
-                new VentasServiceAuthContextStub(true),
-                new VentasRepositoryStub(
+            $repository = new VentasRepositoryStub(
                     documentRows: [
                         654 => ['orden' => 654, 'valorTotal' => 110000, 'establecimiento' => 8, 'caja' => 3, 'fecha' => '2026-04-06', 'hora' => '10:00:00', 'usuario' => 1, 'cod_vendedor' => 0, 'cliente' => 5, 'vendedor' => 0, 'idDocumentoFinal' => 'CMP-654'],
                     ],
@@ -254,13 +268,27 @@ class VentasServiceTest
                     linkedDocument: ['orden' => 777],
                     creditMovement: ['id' => 900],
                     creditAbonos: [['totalAbonos' => 8000, 'fecha_creacion' => '2026-04-06 10:30:00']]
-                )
             );
+            $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(true), $repository);
 
-            $result = $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06');
+            $result = $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-654');
 
             if (($result['data']['documentoFinal']['orden'] ?? 0) !== 654) {
                 throw new \Exception('Unexpected edited purchase credit response');
+            }
+
+            $replay = $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-654');
+            if ($replay !== $result || $repository->paymentReplacements !== 1) {
+                throw new \RuntimeException('Retry changed the response or replaced payments twice');
+            }
+
+            try {
+                $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 7, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-654');
+                throw new \RuntimeException('Changed installments accepted for the same key');
+            } catch (\RuntimeException $error) {
+                if ($error->getCode() !== 409 || $repository->paymentReplacements !== 1) {
+                    throw $error;
+                }
             }
 
             echo "✓ PASSED\n";

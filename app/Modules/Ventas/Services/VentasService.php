@@ -163,6 +163,13 @@ class VentasService
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
         $summary = $this->summarizePayments($payments);
+        $requestId = trim($requestId);
+        $requestKey = $requestId === '' ? null : hash('sha256', $this->normalizeRequestId($requestId));
+        $fingerprint = $requestKey === null ? null : hash('sha256', json_encode([
+            $this->requireAuthenticatedUserId(), $documentOrder, $installments,
+            $installmentDays, $externalInvoice, $supplierId, $establishmentId, $date,
+            PurchaseContentCanonicalizer::hash([], [], $payments),
+        ], JSON_THROW_ON_ERROR));
 
         $repository = $this->repository();
         $repository->beginTransaction();
@@ -171,6 +178,14 @@ class VentasService
             $documentLocked = $repository->lockDocumentForUpdate($documentOrder);
             if ($documentLocked === null) {
                 throw new \RuntimeException('El documento enviado no existe', 404);
+            }
+
+            if ($requestKey !== null) {
+                $previous = $repository->claimPurchaseCreditEdit($requestKey, $fingerprint);
+                if ($previous !== null) {
+                    $repository->commitTransaction();
+                    return $previous;
+                }
             }
 
             $application = $repository->getPurchaseApplication($documentOrder);
@@ -222,9 +237,7 @@ class VentasService
             }
 
             $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
-            $repository->commitTransaction();
-
-            return $this->buildLegacyDocumentResponse($documentoFinal, [
+            $response = $this->buildLegacyDocumentResponse($documentoFinal, [
                 'orden_documento' => $documentOrder,
                 'tipo_operacion' => 'compra_credito_edicion',
                 'pagos_registrados' => $summary['count'],
@@ -236,6 +249,11 @@ class VentasService
                 'establecimiento' => $establishmentId,
                 'fecha_documento' => $date,
             ]);
+            if ($requestKey !== null) {
+                $repository->savePurchaseCreditEditResponse($requestKey, $response);
+            }
+            $repository->commitTransaction();
+            return $response;
         } catch (\Throwable $e) {
             $repository->rollBackTransaction();
             throw $e;
