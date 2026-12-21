@@ -214,13 +214,14 @@ class VentasRepository extends BaseRepository
                  estadoFactura = 'E',
                  campo_info_3 = :factura,
                  cliente = :proveedor,
-                 id_cliente = :proveedor,
+                 id_cliente = :idCliente,
                  establecimiento = :establecimiento,
                  fecha = :fecha
              WHERE orden = :documento",
             [
                 'factura' => $externalInvoice,
                 'proveedor' => $supplierId,
+                'idCliente' => $supplierId,
                 'establecimiento' => $establishmentId,
                 'fecha' => $date,
                 'documento' => $documentOrder,
@@ -247,7 +248,8 @@ class VentasRepository extends BaseRepository
                 campo_info_1, campo_info_2, campo_info_3, campo_auxiliar_2, campo_auxiliar_3
             ) VALUES (
                 getIdContadorByName(:contador), :establecimiento, :caja, 1, :valorParcial,
-                getIngresosByDoc(:documentoBase), (:valorParcial - getIngresosByDoc(:documentoBase)),
+                getIngresosByDoc(:documentoDescuento),
+                (CAST(:valorTotalBase AS DECIMAL(16,2)) - getIngresosByDoc(:documentoBase)),
                 :fecha, :hora, :usuario, :codVendedor, :cliente, :vendedor, 0, 0,
                 'Comprobante', :label, :codigoDocumento, :cuotas, :plazos
             )",
@@ -255,7 +257,9 @@ class VentasRepository extends BaseRepository
                 'contador' => $counterName,
                 'establecimiento' => (int) ($document['establecimiento'] ?? 0),
                 'caja' => (int) ($document['caja'] ?? 0),
-                'valorParcial' => (float) ($document['valorTotal'] ?? 0),
+                'valorParcial' => (string) ($document['valorTotal'] ?? '0'),
+                'valorTotalBase' => (string) ($document['valorTotal'] ?? '0'),
+                'documentoDescuento' => (int) ($document['orden'] ?? 0),
                 'documentoBase' => (int) ($document['orden'] ?? 0),
                 'fecha' => (string) ($document['fecha'] ?? date('Y-m-d')),
                 'hora' => (string) ($document['hora'] ?? date('H:i:s')),
@@ -296,14 +300,16 @@ class VentasRepository extends BaseRepository
              SET valorParcial = :valorParcial,
                  establecimiento = :establecimiento,
                  fecha = :fecha,
-                 descuento = getIngresosByDoc(:documentoBase),
-                 valorTotal = (:valorParcial - getIngresosByDoc(:documentoBase)),
+                 descuento = getIngresosByDoc(:documentoDescuento),
+                 valorTotal = (CAST(:valorTotalBase AS DECIMAL(16,2)) - getIngresosByDoc(:documentoBase)),
                  cliente = :cliente,
                  campo_auxiliar_2 = :cuotas,
                  campo_auxiliar_3 = :plazos
              WHERE orden = :documento",
             [
-                'valorParcial' => (float) ($document['valorTotal'] ?? 0),
+                'valorParcial' => (string) ($document['valorTotal'] ?? '0'),
+                'valorTotalBase' => (string) ($document['valorTotal'] ?? '0'),
+                'documentoDescuento' => $documentOrder,
                 'establecimiento' => (int) ($document['establecimiento'] ?? 0),
                 'fecha' => (string) ($document['fecha'] ?? date('Y-m-d')),
                 'documentoBase' => $documentOrder,
@@ -317,9 +323,14 @@ class VentasRepository extends BaseRepository
 
     public function findCreditMovementByInvoice(int $documentOrder): ?array
     {
-        return $this->fetchOne('SELECT * FROM mst_mov_credito WHERE idFacturaVenta = :documento LIMIT 1', [
-            'documento' => $documentOrder,
-        ]);
+        $movements = $this->fetchAll(
+            'SELECT id, comprobante FROM mst_mov_credito WHERE idFacturaVenta = :documento ORDER BY id LIMIT 2 FOR UPDATE',
+            ['documento' => $documentOrder]
+        );
+        if (count($movements) > 1) {
+            throw new \RuntimeException('La compra tiene más de una cartera vinculada.', 409);
+        }
+        return $movements[0] ?? null;
     }
 
     public function updatePurchaseCreditMovement(int $movementId, array $document, int $documentOrder, int $installments, int $installmentDays): bool
@@ -327,16 +338,15 @@ class VentasRepository extends BaseRepository
         return $this->execute(
             "UPDATE mst_mov_credito
              SET valorInicial = :valorInicial,
-                 edicionCompra = 'true',
+                 edicionCompra = 0,
                  abonoInicial = getIngresosByDoc(:documentoBase),
-                 totalActual = (:valorInicial - getIngresosByDoc(:documentoBase)),
                  idTercero = :tercero,
                  cuotas = :cuotas,
                  plazos = :plazos,
                  fecha_inicio = :fechaInicio
              WHERE id = :movimiento",
             [
-                'valorInicial' => (float) ($document['valorTotal'] ?? 0),
+                'valorInicial' => (string) ($document['valorTotal'] ?? '0'),
                 'documentoBase' => $documentOrder,
                 'tercero' => (int) ($document['cliente'] ?? 0),
                 'cuotas' => $installments,
@@ -347,23 +357,32 @@ class VentasRepository extends BaseRepository
         );
     }
 
-    public function getCreditMovementAbonos(int $movementId): array
+    public function rebuildPurchaseCreditInstallments(int $movementId): void
     {
-        return $this->fetchAll('SELECT * FROM mst_mov_credito_abonos WHERE id_cartera = :movimiento', [
-            'movimiento' => $movementId,
-        ]);
+        try {
+            $this->callProcedure('CALL reconstruir_cuotas_compra_credito(:cartera)', ['cartera' => $movementId]);
+        } catch (\PDOException $exception) {
+            if ((int) ($exception->errorInfo[1] ?? 0) === 30021) {
+                throw new \RuntimeException('Los abonos o las cuotas no son compatibles con el saldo de la compra.', 422, $exception);
+            }
+            throw $exception;
+        }
     }
 
-    public function redistributeCreditAbono(float $amount, int $movementId, string $createdAt): array
+    public function hasInitialPurchaseCreditSchedule(int $movementId): bool
     {
-        return $this->callProcedure(
-            'CALL distribuir_abono_en_cuotas_credito(:totalAbonos, :cartera, :fechaCreacion)',
-            [
-                'totalAbonos' => $amount,
-                'cartera' => $movementId,
-                'fechaCreacion' => $createdAt,
-            ]
-        );
+        return $this->fetchOne(
+            'SELECT credito.id
+             FROM mst_mov_credito AS credito
+             JOIN mst_mov_credito_cuotas AS cuota ON cuota.id_cartera = credito.id
+             WHERE credito.id = :cartera
+             GROUP BY credito.id, credito.cuotas, credito.valorInicial, credito.abonoInicial, credito.totalActual
+             HAVING COUNT(*) = credito.cuotas
+                AND MIN(cuota.valorCuota) >= 0
+                AND SUM(cuota.valorCuota) = credito.valorInicial - credito.abonoInicial
+                AND SUM(cuota.totalActual) = credito.totalActual',
+            ['cartera' => $movementId]
+        ) !== null;
     }
 
     public function getProductById(string $productId): ?array

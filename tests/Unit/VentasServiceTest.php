@@ -43,6 +43,9 @@ class VentasRepositoryStub extends VentasRepository
     public int $stockUpdateCalls = 0;
     public array $insertedLines = [];
     public int $paymentReplacements = 0;
+    public array $rebuiltMovements = [];
+    public int $rollbacks = 0;
+    public bool $rebuildFails = false;
     private array $edits = [];
 
     public function __construct(
@@ -51,7 +54,6 @@ class VentasRepositoryStub extends VentasRepository
         private array $purchaseObjectRows = [],
         private ?array $linkedDocument = null,
         private ?array $creditMovement = null,
-        private array $creditAbonos = [],
         private ?array $saleDocument = null,
         private ?array $product = null,
         private ?array $existence = null,
@@ -61,7 +63,11 @@ class VentasRepositoryStub extends VentasRepository
 
     public function beginTransaction(): bool { return true; }
     public function commitTransaction(): bool { return true; }
-    public function rollBackTransaction(): bool { return true; }
+    public function rollBackTransaction(): bool
+    {
+        $this->rollbacks++;
+        return true;
+    }
     public function replaceDocumentPayments(int $documentOrder, array $payments): void
     {
         $this->paymentReplacements++;
@@ -115,8 +121,14 @@ class VentasRepositoryStub extends VentasRepository
     public function updateLinkedPurchaseAccountDocument(int $linkedDocumentId, array $document, int $documentOrder, int $installments, int $installmentDays): bool { return true; }
     public function findCreditMovementByInvoice(int $documentOrder): ?array { return $this->creditMovement; }
     public function updatePurchaseCreditMovement(int $movementId, array $document, int $documentOrder, int $installments, int $installmentDays): bool { return true; }
-    public function getCreditMovementAbonos(int $movementId): array { return $this->creditAbonos; }
-    public function redistributeCreditAbono(float $amount, int $movementId, string $createdAt): array { return [['_result' => 100]]; }
+    public function hasInitialPurchaseCreditSchedule(int $movementId): bool { return false; }
+    public function rebuildPurchaseCreditInstallments(int $movementId): void
+    {
+        if ($this->rebuildFails) {
+            throw new \RuntimeException('Exceso de abono', 422);
+        }
+        $this->rebuiltMovements[] = $movementId;
+    }
     public function getProductById(string $productId): ?array { return $this->product; }
     public function getActiveProductForUpdate(string $productId): ?array { return $this->product; }
     public function getSaleDocumentView(int $documentOrder): ?array { return $this->saleDocument; }
@@ -235,7 +247,8 @@ class VentasServiceTest
                     ],
                     purchaseObjectRows: [
                         321 => ['objeto' => json_encode(['orden' => 321, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
-                    ]
+                    ],
+                    creditMovement: ['id' => 901, 'comprobante' => 1]
                 )
             );
 
@@ -266,8 +279,7 @@ class VentasServiceTest
                         654 => ['objeto' => json_encode(['orden' => 654, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
                     ],
                     linkedDocument: ['orden' => 777],
-                    creditMovement: ['id' => 900],
-                    creditAbonos: [['totalAbonos' => 8000, 'fecha_creacion' => '2026-04-06 10:30:00']]
+                    creditMovement: ['id' => 900, 'comprobante' => 777]
             );
             $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(true), $repository);
 
@@ -278,8 +290,8 @@ class VentasServiceTest
             }
 
             $replay = $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-654');
-            if ($replay !== $result || $repository->paymentReplacements !== 1) {
-                throw new \RuntimeException('Retry changed the response or replaced payments twice');
+            if ($replay !== $result || $repository->paymentReplacements !== 1 || $repository->rebuiltMovements !== [900]) {
+                throw new \RuntimeException('Retry changed the response or rebuilt the credit twice');
             }
 
             try {
@@ -287,6 +299,16 @@ class VentasServiceTest
                 throw new \RuntimeException('Changed installments accepted for the same key');
             } catch (\RuntimeException $error) {
                 if ($error->getCode() !== 409 || $repository->paymentReplacements !== 1) {
+                    throw $error;
+                }
+            }
+
+            $repository->rebuildFails = true;
+            try {
+                $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-excess');
+                throw new \RuntimeException('The financial failure did not abort the transaction');
+            } catch (\RuntimeException $error) {
+                if ($error->getCode() !== 422 || $repository->rollbacks !== 2) {
                     throw $error;
                 }
             }

@@ -123,13 +123,21 @@ class VentasService
 
             $repository->updatePurchaseCreditDocument($documentOrder);
             $document = $this->requireDocumentRow($documentOrder);
-            $repository->insertAccountDocumentFromBase(
+            $accountDocument = $repository->insertAccountDocumentFromBase(
                 $document,
                 'comprobante_cuentas_por_pagar',
                 'cuenta por pagar desde factura de compra',
                 $installments,
                 $installmentDays
             );
+            $creditMovement = $repository->findCreditMovementByInvoice($documentOrder);
+            if ($creditMovement === null || (int) ($creditMovement['comprobante'] ?? 0) !== $accountDocument) {
+                throw new \RuntimeException('La compra no generó una cartera vinculada al comprobante.', 409);
+            }
+            $movementId = (int) $creditMovement['id'];
+            if (!$repository->hasInitialPurchaseCreditSchedule($movementId)) {
+                $repository->rebuildPurchaseCreditInstallments($movementId);
+            }
             $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
             $repository->commitTransaction();
 
@@ -196,6 +204,7 @@ class VentasService
                 );
             }
 
+            $creditMovement = $repository->findCreditMovementByInvoice($documentOrder);
             $repository->replaceDocumentPayments($documentOrder, $payments);
             $repository->updateEditedPurchaseCreditDocument(
                 $documentOrder,
@@ -207,6 +216,10 @@ class VentasService
 
             $document = $this->requireDocumentRow($documentOrder);
             $linkedDocument = $repository->findLinkedPurchaseAccountDocument((string) ($document['idDocumentoFinal'] ?? ''));
+            if (($linkedDocument === null) !== ($creditMovement === null)
+                || ($creditMovement !== null && (int) ($creditMovement['comprobante'] ?? 0) !== (int) $linkedDocument['orden'])) {
+                throw new \RuntimeException('La cartera y el comprobante de la compra no coinciden.', 409);
+            }
             if ($linkedDocument !== null) {
                 $repository->updateLinkedPurchaseAccountDocument(
                     (int) $linkedDocument['orden'],
@@ -217,7 +230,6 @@ class VentasService
                 );
             }
 
-            $creditMovement = $repository->findCreditMovementByInvoice($documentOrder);
             if ($creditMovement !== null) {
                 $repository->updatePurchaseCreditMovement(
                     (int) $creditMovement['id'],
@@ -227,13 +239,7 @@ class VentasService
                     $installmentDays
                 );
 
-                foreach ($repository->getCreditMovementAbonos((int) $creditMovement['id']) as $abono) {
-                    $repository->redistributeCreditAbono(
-                        (float) ($abono['totalAbonos'] ?? 0),
-                        (int) $creditMovement['id'],
-                        (string) ($abono['fecha_creacion'] ?? date('Y-m-d H:i:s'))
-                    );
-                }
+                $repository->rebuildPurchaseCreditInstallments((int) $creditMovement['id']);
             }
 
             $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
