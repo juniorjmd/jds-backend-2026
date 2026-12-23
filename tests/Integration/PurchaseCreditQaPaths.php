@@ -1,0 +1,191 @@
+<?php
+declare(strict_types=1);
+require __DIR__ . '/../../vendor/autoload.php';
+use App\Core\Http\Request;
+use App\Core\Tenancy\TenantConfig;
+use App\Core\Tenancy\TenantContext;
+use App\Modules\Documentos\Repositories\DocumentosRepository;
+use App\Modules\Documentos\Services\DocumentosService;
+$db = 'jds_credit_real_offline';
+$pipe = '\\\\.\\pipe\\JdsOrq4CreditOffline';
+$pdo = new PDO("mysql:host=.;unix_socket=$pipe;dbname=$db;charset=utf8mb4", 'root', '', [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_EMULATE_PREPARES => false,
+]);
+$identity = $pdo->query('SELECT DATABASE() db, @@skip_networking offline,@@datadir datadir')->fetch();
+if ($identity['db'] !== $db || (int) $identity['offline'] !== 1
+    || basename(rtrim(str_replace('\\', '/', $identity['datadir']), '/')) !== 'orq4-mariadb-offline') {
+    throw new RuntimeException('Expected isolated database');
+}
+$pdo->exec('SET SQL_SAFE_UPDATES=0');
+$credit = (int) $pdo->query('SELECT id FROM mst_mov_credito WHERE comprobante=502')->fetchColumn();
+function callId(PDO $pdo, string $sql): int {
+    $stmt = $pdo->query($sql);
+    $id = (int) ($stmt->fetch()['idIngresado'] ?? 0);
+    $stmt->closeCursor();
+    if ($id <= 0) throw new RuntimeException('No issued document');
+    return $id;
+}
+function wallet(PDO $pdo, int $credit): array {
+    return $pdo->query("SELECT totalAbonos,totalDevolucion,totalActual FROM mst_mov_credito WHERE id=$credit")->fetch();
+}
+function expect(bool $condition, string $message): void
+{
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+function paymentDraft(PDO $pdo, int $credit, int $amount, int $user = 1): int
+{
+    $pdo->beginTransaction();
+    $id = callId($pdo, "CALL crearNuevoDocumentoAbonoCxP($user,1,1)");
+    $pdo->exec("INSERT INTO documentos_listado_productos (orden,tipoDocumento,idDocumento,idProducto,nombreProducto,presioVenta,presioSinIVa,IVA,cantidadVendida,valorTotal,usuario,hora,cant_real_descontada,id_externo_auxiliar,idDocBase,estado_linea_venta)
+        VALUES ($id,4,$id,'FIX','Fixture',$amount,$amount,0,1,$amount,$user,CURTIME(),1,$credit,501,'C')");
+    $pdo->exec("INSERT INTO documentos_pagos (idDocumento,idMedioDePago,valorPagado,valorTotalAPagar,referencia)
+        VALUES ($id,1,$amount,$amount,'Fixture transferencia')");
+    $pdo->commit();
+    return $id;
+}
+function closePayment(PDO $pdo, int $id): void
+{
+    $pdo->beginTransaction();
+    try {
+        $pdo->exec("UPDATE documentos SET tipoDocumentoFinal=3 WHERE orden=$id");
+        $pdo->commit();
+    } catch (Throwable $error) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $error;
+    }
+}
+function refundService(PDO $pdo, string $db): DocumentosService
+{
+    $tenant = new TenantConfig('qa-fixture', true, ['localhost'], ['http://localhost'], '.', 3306, $db, 'root', 'unused');
+    $repository = new DocumentosRepository(new TenantContext($tenant, $pdo));
+    $auth = new class {
+        public function resolve(Request $request): array {return ['success' => true, 'compact_user' => ['id' => 1]];}
+        public function getUserWarehouseScopes(int $userId): array {return [['idBodega' => 5, 'idEstablecimiento' => 1]];}
+        public function getUserSalesWarehouseScopes(int $userId): array {return [['idBodega' => 5]];}
+    };
+    return new DocumentosService(new Request('POST', [], [], [], []), $auth, $repository);
+}
+function refundPayload(PDO $pdo, int $quantity): array
+{
+    return [
+        'idDocF' => $pdo->query('SELECT idDocumentoFinal FROM documentos WHERE orden=501')->fetchColumn(),
+        'pdrReturn' => [['id' => 501, 'cnt' => $quantity]], 'payReturn' => [], 'exedente' => 0,
+    ];
+}
+function assertWallet(PDO $pdo, int $credit, int $paid, int $returned, int $balance): void
+{
+    expect(array_map('floatval', array_values(wallet($pdo, $credit))) === [(float) $paid, (float) $returned, (float) $balance], 'Credit header did not reconcile');
+    $quota = $pdo->query("SELECT SUM(totalPagado) pagado,SUM(totalActual) saldo,COUNT(*) cantidad FROM mst_mov_credito_cuotas WHERE id_cartera=$credit")->fetch();
+    expect((float) $quota['pagado'] === (float) ($paid + $returned) && (float) $quota['saldo'] === (float) $balance && (int) $quota['cantidad'] === 2, 'Credit schedule did not reconcile');
+}
+function concurrentWithReconstruction(PDO $pdo, int $credit, string $operation, int $document = 0): void
+{
+    $pdo->beginTransaction();
+    $pdo->query("CALL reconstruir_cuotas_compra_credito($credit)")->closeCursor();
+    $process = proc_open([PHP_BINARY, '-c', php_ini_loaded_file(), __FILE__, $operation, (string) $document], [
+        0 => ['pipe','r'], 1 => ['pipe','w'], 2 => ['pipe','w'],
+    ], $pipes);
+    expect(is_resource($process), 'Worker could not start');
+    fclose($pipes[0]);
+    try {
+        $waits = 0;
+        for ($i = 0; $i < 50 && proc_get_status($process)['running']; $i++) {
+            $waits = (int) $pdo->query('SELECT COUNT(*) FROM information_schema.INNODB_LOCK_WAITS')->fetchColumn();
+            if ($waits > 0) {
+                break;
+            }
+            usleep(100000);
+        }
+        expect($waits > 0, 'Worker did not wait on a transaction lock');
+        $pdo->commit();
+        $error = stream_get_contents($pipes[2]);
+        $output = stream_get_contents($pipes[1]);
+        expect(str_contains($output, 'worker completed'), trim($error . ' ' . $output));
+    } finally {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($process);
+    }
+}
+
+if (($argv[1] ?? '') === 'pay') {
+    closePayment($pdo, (int) $argv[2]);
+    echo "worker completed\n";
+    exit;
+}
+if (($argv[1] ?? '') === 'refund') {
+    refundService($pdo, $db)->createNotaDebitoDocument(refundPayload($pdo, 1), 'fixture-concurrent-refund');
+    echo "worker completed\n";
+    exit;
+}
+
+expect($credit > 0, 'The real account document trigger did not create the credit');
+$payment = paymentDraft($pdo,$credit,20);
+closePayment($pdo,$payment);
+closePayment($pdo,$payment);
+assertWallet($pdo,$credit,20,0,80);
+expect((int) $pdo->query("SELECT COUNT(*) FROM mst_mov_credito_abonos WHERE comprobante=$payment AND fecha_creacion IS NOT NULL")->fetchColumn() === 1, 'Payment retry produced another ledger row');
+expect((int) $pdo->query("SELECT COUNT(*) FROM cnt_operaciones WHERE idDocumento=$payment AND totalDebito=20 AND totalCredito=20")->fetchColumn() === 1, 'Payment did not finish its actual accounting');
+expect((int) $pdo->query("SELECT COUNT(*) FROM vw_obj_documentos_pagos WHERE idDocumento=501 AND idMedioDePago=-1 AND valorPagado=20")->fetchColumn() === 1, 'Payment not shown once by the document view');
+expect((int) $pdo->query("SELECT COUNT(*) FROM documentos_pagos WHERE idDocumento=501 AND idMedioDePago=-1")->fetchColumn() === 0, 'Credit payment rewrote a purchase payment');
+echo "Paid and replayed through documentos_AFTER_UPDATE and sp_generar_abonos_credito\n";
+
+$excess = paymentDraft($pdo,$credit,200);
+try {
+    closePayment($pdo,$excess);
+    throw new RuntimeException('Excess payment accepted');
+} catch (PDOException $error) {
+    expect((int) ($error->errorInfo[1]??0) === 30021, 'Unexpected payment failure ' . $error->getMessage());
+}
+assertWallet($pdo,$credit,20,0,80);
+expect((int) $pdo->query("SELECT tipoDocumentoFinal FROM documentos WHERE orden=$excess")->fetchColumn() === 4
+    && (int) $pdo->query("SELECT COUNT(*) FROM cnt_operaciones WHERE idDocumento=$excess")->fetchColumn() === 0
+    && (int) $pdo->query("SELECT COUNT(*) FROM mst_mov_credito_abonos WHERE comprobante=$excess")->fetchColumn() === 0, 'Payment rollback left residue');
+
+$service = refundService($pdo,$db);
+$payload = refundPayload($pdo,1);
+$result = $service->createNotaDebitoDocument($payload,'fixture-refund');
+expect($service->createNotaDebitoDocument($payload,'fixture-refund') === $result, 'Refund replay changed the receipt');
+assertWallet($pdo,$credit,20,10,70);
+$refund = (int) $result['documentId'];
+expect((int) $pdo->query("SELECT COUNT(*) FROM mst_mov_credito_abonos WHERE comprobante=$refund AND origen='devolucion' AND fecha_creacion IS NOT NULL")->fetchColumn() === 1, 'Refund was not registered exactly once');
+$counts = fn (): array => $pdo->query("SELECT (SELECT COUNT(*) FROM documentos) documentos,(SELECT COUNT(*) FROM cnt_operaciones) operaciones,(SELECT COUNT(*) FROM documentos_compra_ediciones) recibos,(SELECT cant_real_descontada FROM documentos_listado_productos WHERE id=501) cantidad")->fetch();
+$before = $counts();
+try {
+    $service->createNotaDebitoDocument(refundPayload($pdo,8),'fixture-excess-refund');
+    throw new RuntimeException('Excess refund accepted');
+} catch (RuntimeException $error) {
+    expect($error->getCode() === 422, 'Unexpected refund failure ' . $error->getMessage());
+}
+expect($before === $counts() && !$pdo->inTransaction(), 'Refund rollback left residue');
+assertWallet($pdo,$credit,20,10,70);
+echo "Refund through DocumentosService, retry, and actual payment/refund rollback passed\n";
+
+$next = paymentDraft($pdo,$credit,5);
+concurrentWithReconstruction($pdo,$credit,'pay',$next);
+assertWallet($pdo,$credit,25,10,65);
+concurrentWithReconstruction($pdo,$credit,'refund');
+assertWallet($pdo,$credit,25,20,55);
+echo "Real payment and refund waited for concurrent reconstruction and reconciled\n";
+
+$pdo->exec("INSERT INTO documentos_compra_aplicaciones (id_documento,request_id,content_hash,estado,id_usuario)
+    VALUES (501,'fixture-applied',REPEAT('a',64),'APLICADA',2)");
+$next = paymentDraft($pdo,$credit,5,2);
+closePayment($pdo,$next);
+assertWallet($pdo,$credit,30,20,50);
+expect((int) $pdo->query("SELECT COUNT(*) FROM documentos_pagos WHERE idDocumento=501")->fetchColumn() === 0, 'Payment mutated an applied purchase');
+try {
+    $pdo->exec("INSERT INTO documentos_pagos (idDocumento,idMedioDePago,valorPagado,valorTotalAPagar) VALUES (501,1,1,1)");
+    throw new RuntimeException('Applied purchase guard weakened');
+} catch (PDOException $error) {
+    expect(str_contains($error->getMessage(),'PURCHASE_REVISION_REQUIRED'), 'Unexpected applied-purchase guard failure');
+}
+echo "Same operator opened and closed a payment without mutating the applied purchase\n";

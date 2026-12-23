@@ -204,6 +204,11 @@ BEGIN
     DECLARE abonos_invalidos INT;
     DECLARE cuotas_pendientes INT;
     DECLARE total_contabilizado DECIMAL(24,2);
+    DECLARE cuota_previa INT;
+    DECLARE cuotas_agotadas BOOLEAN DEFAULT FALSE;
+    DECLARE cuotas_previas CURSOR FOR
+        SELECT id FROM mst_mov_credito_cuotas WHERE id_cartera = p_cartera ORDER BY id FOR UPDATE;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET cuotas_agotadas = TRUE;
 
     IF NOT @@in_transaction THEN
         SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30022,
@@ -242,7 +247,17 @@ BEGIN
             MESSAGE_TEXT = 'La cartera tiene abonos pendientes o sin respaldo conciliado';
     END IF;
 
-    DELETE FROM mst_mov_credito_cuotas WHERE id_cartera = p_cartera;
+    -- QA has no index on id_cartera. Use the primary key for each deletion
+    -- because the real document triggers leave SQL_SAFE_UPDATES enabled.
+    OPEN cuotas_previas;
+    eliminar_cuotas: LOOP
+        FETCH cuotas_previas INTO cuota_previa;
+        IF cuotas_agotadas THEN
+            LEAVE eliminar_cuotas;
+        END IF;
+        DELETE FROM mst_mov_credito_cuotas WHERE id = cuota_previa;
+    END LOOP;
+    CLOSE cuotas_previas;
     SET valor_cuota = ROUND(principal / cantidad, 2);
     IF valor_cuota * (cantidad - 1) > principal THEN
         SET valor_cuota = TRUNCATE(principal / cantidad, 2);

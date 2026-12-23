@@ -33,6 +33,8 @@ class DocumentosRepositoryStub extends DocumentosRepository
 {
     public array $lockOrder = [];
     public array $productTypes = [];
+    public array $creditRefunds = [];
+    private array $creditReceipts = [];
 
     public function __construct(
         private array $userDocuments = [],
@@ -59,6 +61,20 @@ class DocumentosRepositoryStub extends DocumentosRepository
     public function beginTransaction(): bool { return true; }
     public function commitTransaction(): bool { return true; }
     public function rollBackTransaction(): bool { return true; }
+
+    public function claimPurchaseCreditRequest(string $requestKey, string $fingerprint): ?array
+    {
+        $this->creditReceipts[$requestKey] ??= ['fingerprint' => $fingerprint, 'response' => null];
+        if ($this->creditReceipts[$requestKey]['fingerprint'] !== $fingerprint) {
+            throw new \RuntimeException('Conflicto de request_id', 409);
+        }
+        return $this->creditReceipts[$requestKey]['response'];
+    }
+
+    public function savePurchaseCreditResponse(string $requestKey, array $response): void
+    {
+        $this->creditReceipts[$requestKey]['response'] = $response;
+    }
 
     public function getUserDocuments(int $userId, bool $validateBox): array
     {
@@ -138,7 +154,11 @@ class DocumentosRepositoryStub extends DocumentosRepository
     public function updateDocumentToDelivery(int $documentId): bool { return true; }
     public function changeDocumentBox(int $boxId, int $userId, int $documentId): bool { return true; }
     public function insertAccountingOperation(int $userId, string $documentCode, string $documentName, string $documentDescription, int $documentOrder, int $clientId): int { return 900; }
-    public function insertCreditMovementAbono(int $creditMovementId, int $userId, float $totalAbonos, int $comprobante): bool { return true; }
+    public function insertCreditMovementAbono(int $creditMovementId, int $userId, float $totalAbonos, int $comprobante): bool
+    {
+        $this->creditRefunds[] = [$creditMovementId, $userId, $totalAbonos, $comprobante];
+        return true;
+    }
     public function insertDebitCreditTransaction(int $accountId, float $debit, float $credit, int $userId, int $operationId, string $origin, int $thirdPartyId): bool { return true; }
     public function insertPaymentReturnTransactionFromMedium(int $mediumId, float $amount, int $fallbackAccountId, int $userId, int $operationId, int $thirdPartyId): bool { return true; }
     public function executeResumenProcedure(string $procedure, array $params): array { return $this->summaryResults[$procedure] ?? []; }
@@ -811,7 +831,7 @@ class DocumentosServiceTest
 
     private function testCreateNotaDebitoDocumentReturnsDocumentoFinal(): void
     {
-        echo "TEST 16: createNotaDebitoDocument returns documentoFinal... ";
+        echo "TEST 16: createNotaDebitoDocument returns the saved response on retry... ";
 
         try {
             $repository = new DocumentosRepositoryStub(
@@ -851,7 +871,7 @@ class DocumentosServiceTest
                 ]
             );
 
-            $result = $this->service(true, $repository)->createNotaDebitoDocument([
+            $payload = [
                 'idDocF' => 'FAC-1',
                 'pdrReturn' => [[
                     'id' => 15,
@@ -862,10 +882,22 @@ class DocumentosServiceTest
                     'cnt' => 3000,
                 ]],
                 'exedente' => 2000,
-            ]);
+            ];
+            $service = $this->service(true, $repository);
+            $result = $service->createNotaDebitoDocument($payload, 'nota-82');
+            $retry = $service->createNotaDebitoDocument($payload, 'nota-82');
 
-            if (($result['documentId'] ?? 0) !== 82 || ($result['documentoFinal']['orden'] ?? 0) !== 82) {
+            if (($result['documentId'] ?? 0) !== 82 || ($result['documentoFinal']['orden'] ?? 0) !== 82
+                || $result !== $retry || $repository->creditRefunds !== [[444, 123, 13000.0, 82]]) {
                 throw new \Exception('invalid nota debito payload');
+            }
+            try {
+                $service->createNotaDebitoDocument(array_replace($payload, ['exedente' => 1000]), 'nota-82');
+                throw new \RuntimeException('Retry with another value accepted');
+            } catch (\RuntimeException $exception) {
+                if ($exception->getCode() !== 409 || count($repository->creditRefunds) !== 1) {
+                    throw $exception;
+                }
             }
 
             echo "✓ PASSED\n";

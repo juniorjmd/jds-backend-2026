@@ -172,7 +172,10 @@ class DocumentosController
     public function createNotaDebitoDocument(): void
     {
         try {
-            Response::ok($this->service->createNotaDebitoDocument((array) $this->request->input('_documentoAbono', [])));
+            Response::ok($this->service->createNotaDebitoDocument(
+                (array) $this->request->input('_documentoAbono', []),
+                (string) $this->request->input('_request_id', '')
+            ));
         } catch (\Throwable $e) {
             $this->failFromThrowable('GENERAR_DOCUMENTOS_NOTA_DEBITO_ERROR', $e);
         }

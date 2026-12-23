@@ -4,9 +4,12 @@ declare(strict_types=1);
 namespace App\Modules\Documentos\Repositories;
 
 use App\Core\Database\BaseRepository;
+use App\Modules\Compras\Support\PurchaseCreditRequestJournal;
 
 class DocumentosRepository extends BaseRepository
 {
+    use PurchaseCreditRequestJournal;
+
     public function beginTransaction(): bool
     {
         return parent::beginTransaction();
@@ -19,7 +22,7 @@ class DocumentosRepository extends BaseRepository
 
     public function rollBackTransaction(): bool
     {
-        return parent::rollBack();
+        return !$this->connection()->inTransaction() || parent::rollBack();
     }
 
     public function lockDocumentForUpdate(int $documentId): ?array
@@ -230,10 +233,22 @@ class DocumentosRepository extends BaseRepository
 
     public function returnProductFromNotaDebitoLine(int $lineId, float $quantity): array
     {
-        return $this->callProcedure('CALL sp_devolver_producto_nota_debito(:idFactura, :_cnt)', [
-            'idFactura' => $lineId,
-            '_cnt' => $quantity,
-        ]);
+        $statement = $this->prepare('CALL sp_devolver_producto_nota_debito(:idFactura, :_cnt)');
+        $statement->execute(['idFactura' => $lineId, '_cnt' => $quantity]);
+        $result = [];
+        try {
+            do {
+                if ($statement->columnCount() > 0) {
+                    $rows = $statement->fetchAll();
+                    if (isset($rows[0]['_result'])) {
+                        $result = $rows;
+                    }
+                }
+            } while ($statement->nextRowset());
+        } finally {
+            $statement->closeCursor();
+        }
+        return $result;
     }
 
     public function closeDocumentPayments(int $documentId): array
@@ -348,9 +363,14 @@ class DocumentosRepository extends BaseRepository
 
     public function getCreditMovementByInvoice(int $invoiceId): ?array
     {
-        return $this->fetchOne('SELECT * FROM mst_mov_credito WHERE idFacturaVenta = :factura LIMIT 1', [
-            'factura' => $invoiceId,
-        ]);
+        $movements = $this->fetchAll(
+            'SELECT id FROM mst_mov_credito WHERE idFacturaVenta = :factura ORDER BY id LIMIT 2 FOR UPDATE',
+            ['factura' => $invoiceId]
+        );
+        if (count($movements) > 1) {
+            throw new \RuntimeException('La compra tiene más de una cartera vinculada.', 409);
+        }
+        return $movements[0] ?? null;
     }
 
     public function getDocumentLine(int $lineId): ?array
@@ -555,12 +575,13 @@ class DocumentosRepository extends BaseRepository
             ) VALUES (
                 :usuario, NOW(), NOW(),
                 CONCAT('Opr. auto. POS - Mov. Cnt. Nota Debito Pagos','-Doc => ', :codigo),
-                CONCAT('Documento creado desde Nota Debito : ', :nombre, '-', :descripcion, '- Compra => ', :codigo),
+                CONCAT('Documento creado desde Nota Debito : ', :nombre, '-', :descripcion, '- Compra => ', :codigoDescripcion),
                 :documento, :persona
             )",
             [
                 'usuario' => $userId,
                 'codigo' => $documentCode,
+                'codigoDescripcion' => $documentCode,
                 'nombre' => $documentName,
                 'descripcion' => $documentDescription,
                 'documento' => $documentOrder,
@@ -573,17 +594,38 @@ class DocumentosRepository extends BaseRepository
 
     public function insertCreditMovementAbono(int $creditMovementId, int $userId, float $totalAbonos, int $comprobante): bool
     {
-        return $this->execute(
-            'INSERT INTO mst_mov_credito_abonos (id_cartera, usuario_creacion, totalAbonos, comprobante, origen)
-             VALUES (:cartera, :usuario, :total, :comprobante, :origen)',
-            [
-                'cartera' => $creditMovementId,
-                'usuario' => $userId,
-                'total' => $totalAbonos,
-                'comprobante' => $comprobante,
-                'origen' => 'devolucion',
-            ]
+        $amount = number_format($totalAbonos, 2, '.', '');
+        $reference = ['cartera' => $creditMovementId, 'comprobante' => $comprobante];
+        // The caller holds the credit header lock before checking the debit note.
+        $existing = $this->fetchAll(
+            "SELECT totalAbonos FROM mst_mov_credito_abonos
+             WHERE id_cartera = :cartera AND comprobante = :comprobante AND origen = 'devolucion'
+             LIMIT 2 FOR UPDATE",
+            $reference
         );
+        if ($existing !== []) {
+            if (count($existing) !== 1 || (string) $existing[0]['totalAbonos'] !== $amount) {
+                throw new \RuntimeException('La nota débito ya registró una devolución distinta.', 409);
+            }
+            return true;
+        }
+
+        try {
+            return $this->execute(
+                "INSERT INTO mst_mov_credito_abonos (id_cartera, usuario_creacion, totalAbonos, comprobante, origen, fecha_creacion)
+                 VALUES (:cartera, :usuario, :total, :comprobante, 'devolucion', CURRENT_TIMESTAMP())",
+                $reference + ['usuario' => $userId, 'total' => $amount]
+            );
+        } catch (\PDOException $exception) {
+            $databaseError = (int) ($exception->errorInfo[1] ?? 0);
+            if ($databaseError === 30021) {
+                throw new \RuntimeException('La devolución no puede aplicarse al saldo de la compra.', 422, $exception);
+            }
+            if ($databaseError === 30024) {
+                throw new \RuntimeException('La cartera cambió o requiere conciliación. Vuelva a consultar la compra.', 409, $exception);
+            }
+            throw $exception;
+        }
     }
 
     public function insertDebitCreditTransaction(int $accountId, float $debit, float $credit, int $userId, int $operationId, string $origin, int $thirdPartyId): bool

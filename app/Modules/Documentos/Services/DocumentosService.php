@@ -313,16 +313,29 @@ class DocumentosService
         }
     }
 
-    public function createNotaDebitoDocument(array $payload): array
+    public function createNotaDebitoDocument(array $payload, string $requestId = ''): array
     {
         $this->assertRequiredKeys($payload, ['idDocF', 'pdrReturn', 'payReturn', 'exedente']);
         $this->assertListPayload($payload['pdrReturn']);
 
         $userId = $this->requireAuthenticatedUserId();
+        $requestId = trim($requestId);
+        $requestKey = $requestId === '' ? null : hash('sha256', 'compra_nota_debito:' . $this->normalizePurchaseRequestId($requestId));
+        $fingerprint = $requestKey === null ? null : hash('sha256', json_encode([
+            $userId, $payload['idDocF'], $payload['pdrReturn'], $payload['payReturn'], $payload['exedente'],
+        ], JSON_THROW_ON_ERROR));
         $repository = $this->repository();
         $repository->beginTransaction();
 
         try {
+            if ($requestKey !== null) {
+                $receipt = $repository->claimPurchaseCreditRequest($requestKey, $fingerprint);
+                if ($receipt !== null) {
+                    $repository->commitTransaction();
+                    return $receipt;
+                }
+            }
+
             $sourceDocument = $repository->getDocumentViewByCode((string) $payload['idDocF']);
             if ($sourceDocument === null) {
                 throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
@@ -385,6 +398,7 @@ class DocumentosService
                     'usuario' => $userId,
                     'cant_real_descontada' => $quantity,
                     'id_existencia' => (int) ($line['id_existencia'] ?? 0),
+                    'idDocBase' => (int) $line['orden'],
                     'estado_linea_venta' => 'D',
                 ]);
             }
@@ -417,12 +431,13 @@ class DocumentosService
 
                 $creditMovement = $repository->getCreditMovementByInvoice((int) ($sourceDocument['orden'] ?? 0));
                 if ($creditMovement !== null) {
-                    $repository->insertCreditMovementAbono(
-                        (int) $creditMovement['id'],
-                        $userId,
-                        $totalReturned - $excedente,
-                        $documentId
-                    );
+                    $creditAmount = round($totalReturned - $excedente, 2);
+                    if ($creditAmount < 0) {
+                        throw new \RuntimeException('El excedente supera el valor de la devolución.', 422);
+                    }
+                    if ($creditAmount > 0) {
+                        $repository->insertCreditMovementAbono((int) $creditMovement['id'], $userId, $creditAmount, $documentId);
+                    }
                 }
 
                 foreach ((array) ($payload['payReturn'] ?? []) as $item) {
@@ -443,9 +458,12 @@ class DocumentosService
             }
 
             $documentoFinal = $this->fetchDocumentObject($documentId);
+            $response = $this->buildDocumentActionResponse('Documento de nota débito generado correctamente', $documentId, $documentoFinal);
+            if ($requestKey !== null) {
+                $repository->savePurchaseCreditResponse($requestKey, $response);
+            }
             $repository->commitTransaction();
-
-            return $this->buildDocumentActionResponse('Documento de nota débito generado correctamente', $documentId, $documentoFinal);
+            return $response;
         } catch (\Throwable $e) {
             $repository->rollBackTransaction();
             throw $e;
