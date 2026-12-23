@@ -19,7 +19,7 @@ class VentasRepository extends BaseRepository
 
     public function rollBackTransaction(): bool
     {
-        return parent::rollBack();
+        return !$this->connection()->inTransaction() || parent::rollBack();
     }
 
     public function lockDocumentForUpdate(int $documentOrder): ?array
@@ -30,7 +30,7 @@ class VentasRepository extends BaseRepository
         );
     }
 
-    public function claimPurchaseCreditEdit(string $requestKey, string $fingerprint): ?array
+    public function claimPurchaseCreditRequest(string $requestKey, string $fingerprint): ?array
     {
         $this->execute(
             'INSERT INTO documentos_compra_ediciones (request_key, fingerprint)
@@ -52,12 +52,12 @@ class VentasRepository extends BaseRepository
             : json_decode($entry['response_json'], true, 512, JSON_THROW_ON_ERROR);
     }
 
-    public function savePurchaseCreditEditResponse(string $requestKey, array $response): void
+    public function savePurchaseCreditResponse(string $requestKey, array $response): void
     {
         $this->execute(
             'UPDATE documentos_compra_ediciones SET response_json = :response
              WHERE request_key = :request_key',
-            ['request_key' => $requestKey, 'response' => json_encode($response, JSON_THROW_ON_ERROR)]
+            ['request_key' => $requestKey, 'response' => json_encode($response, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION)]
         );
     }
 
@@ -128,6 +128,23 @@ class VentasRepository extends BaseRepository
             . ', @jds_purchase_revision = ' . (string) $revision
             . ', @jds_purchase_document = ' . (string) $documentOrder
             . ', @jds_purchase_user = ' . (string) $userId
+        );
+    }
+
+    public function clearPurchaseApplicationContext(): void
+    {
+        $this->db->exec(
+            'SET @jds_purchase_request_id = NULL, @jds_purchase_content_hash = NULL,
+                 @jds_purchase_revision = NULL, @jds_purchase_document = NULL, @jds_purchase_user = NULL'
+        );
+    }
+
+    public function getDocumentPayments(int $documentOrder): array
+    {
+        return $this->fetchAll(
+            'SELECT idMedioDePago, valorPagado, valorTotalAPagar, valorRecibido, vueltos, referencia
+             FROM documentos_pagos WHERE idDocumento = :documento AND idMedioDePago <> -1',
+            ['documento' => $documentOrder]
         );
     }
 
@@ -277,14 +294,14 @@ class VentasRepository extends BaseRepository
         return (int) $this->db->lastInsertId();
     }
 
-    public function findLinkedPurchaseAccountDocument(string $documentCode): ?array
+    public function findLinkedPurchaseAccountDocument(int $accountOrder, string $documentCode): ?array
     {
         return $this->fetchOne(
-            "SELECT * FROM documentos
-             WHERE campo_info_3 = :codigo
+            "SELECT orden, campo_auxiliar_2, campo_auxiliar_3 FROM documentos
+             WHERE orden = :cuenta AND campo_info_3 = :codigo
                AND tipoDocumentoFinal = getIdContadorByName('comprobante_cuentas_por_pagar')
-             LIMIT 1",
-            ['codigo' => $documentCode]
+             FOR UPDATE",
+            ['cuenta' => $accountOrder, 'codigo' => $documentCode]
         );
     }
 
@@ -324,7 +341,8 @@ class VentasRepository extends BaseRepository
     public function findCreditMovementByInvoice(int $documentOrder): ?array
     {
         $movements = $this->fetchAll(
-            'SELECT id, comprobante FROM mst_mov_credito WHERE idFacturaVenta = :documento ORDER BY id LIMIT 2 FOR UPDATE',
+            'SELECT id, comprobante, cuotas, plazos FROM mst_mov_credito
+             WHERE idFacturaVenta = :documento ORDER BY id LIMIT 2 FOR UPDATE',
             ['documento' => $documentOrder]
         );
         if (count($movements) > 1) {
@@ -362,8 +380,12 @@ class VentasRepository extends BaseRepository
         try {
             $this->callProcedure('CALL reconstruir_cuotas_compra_credito(:cartera)', ['cartera' => $movementId]);
         } catch (\PDOException $exception) {
-            if ((int) ($exception->errorInfo[1] ?? 0) === 30021) {
+            $databaseError = (int) ($exception->errorInfo[1] ?? 0);
+            if ($databaseError === 30021) {
                 throw new \RuntimeException('Los abonos o las cuotas no son compatibles con el saldo de la compra.', 422, $exception);
+            }
+            if ($databaseError === 30024) {
+                throw new \RuntimeException('El historial de abonos no coincide con la cartera. Vuelva a consultar la compra.', 409, $exception);
             }
             throw $exception;
         }
@@ -376,9 +398,19 @@ class VentasRepository extends BaseRepository
              FROM mst_mov_credito AS credito
              JOIN mst_mov_credito_cuotas AS cuota ON cuota.id_cartera = credito.id
              WHERE credito.id = :cartera
+                AND credito.totalAbonos = 0 AND COALESCE(credito.totalDevolucion, 0) = 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM mst_mov_credito_abonos AS abono
+                    WHERE abono.id_cartera = credito.id AND abono.totalAbonos <> 0
+                )
              GROUP BY credito.id, credito.cuotas, credito.valorInicial, credito.abonoInicial, credito.totalActual
              HAVING COUNT(*) = credito.cuotas
-                AND MIN(cuota.valorCuota) >= 0
+                AND COUNT(DISTINCT cuota.numero_cuota) = credito.cuotas
+                AND MIN(cuota.numero_cuota) = 1 AND MAX(cuota.numero_cuota) = credito.cuotas
+                AND SUM(CASE WHEN cuota.valorCuota >= 0 AND cuota.totalPagado = 0 AND cuota.totalActual >= 0
+                    AND cuota.abono = 0 AND COALESCE(cuota.ultimoAbono, 0) = 0 AND cuota.fechaPago IS NULL
+                    AND cuota.fecha_max_pago = DATE_ADD(credito.fecha_inicio, INTERVAL (cuota.numero_cuota * credito.plazos) DAY)
+                    THEN 0 ELSE 1 END) = 0
                 AND SUM(cuota.valorCuota) = credito.valorInicial - credito.abonoInicial
                 AND SUM(cuota.totalActual) = credito.totalActual',
             ['cartera' => $movementId]

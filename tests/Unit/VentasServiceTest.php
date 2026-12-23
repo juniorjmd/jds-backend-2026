@@ -45,7 +45,11 @@ class VentasRepositoryStub extends VentasRepository
     public int $paymentReplacements = 0;
     public array $rebuiltMovements = [];
     public int $rollbacks = 0;
+    public int $commits = 0;
     public bool $rebuildFails = false;
+    public bool $skipApplication = false;
+    public bool $initialScheduleValid = false;
+    public array $persistedPayments = [];
     private array $edits = [];
 
     public function __construct(
@@ -62,7 +66,7 @@ class VentasRepositoryStub extends VentasRepository
     }
 
     public function beginTransaction(): bool { return true; }
-    public function commitTransaction(): bool { return true; }
+    public function commitTransaction(): bool { $this->commits++; return true; }
     public function rollBackTransaction(): bool
     {
         $this->rollbacks++;
@@ -72,7 +76,7 @@ class VentasRepositoryStub extends VentasRepository
     {
         $this->paymentReplacements++;
     }
-    public function claimPurchaseCreditEdit(string $requestKey, string $fingerprint): ?array
+    public function claimPurchaseCreditRequest(string $requestKey, string $fingerprint): ?array
     {
         $this->edits[$requestKey] ??= ['fingerprint' => $fingerprint, 'response' => null];
         if ($this->edits[$requestKey]['fingerprint'] !== $fingerprint) {
@@ -80,7 +84,7 @@ class VentasRepositoryStub extends VentasRepository
         }
         return $this->edits[$requestKey]['response'];
     }
-    public function savePurchaseCreditEditResponse(string $requestKey, array $response): void
+    public function savePurchaseCreditResponse(string $requestKey, array $response): void
     {
         $this->edits[$requestKey]['response'] = $response;
     }
@@ -101,7 +105,7 @@ class VentasRepositoryStub extends VentasRepository
     }
     public function getPurchaseApplicationByRequestId(string $requestId): ?array
     {
-        return null;
+        return ($this->purchaseApplication['request_id'] ?? '') === $requestId ? $this->purchaseApplication : null;
     }
     public function setPurchaseApplicationContext(
         int $documentOrder,
@@ -109,7 +113,16 @@ class VentasRepositoryStub extends VentasRepository
         string $contentHash,
         int $revision,
         int $userId
-    ): void {}
+    ): void {
+        if (!$this->skipApplication) {
+            $this->purchaseApplication = [
+                'estado' => 'APLICADA', 'id_documento' => $documentOrder,
+                'request_id' => $requestId, 'content_hash' => $contentHash,
+            ];
+        }
+    }
+    public function clearPurchaseApplicationContext(): void {}
+    public function getDocumentPayments(int $documentOrder): array { return $this->persistedPayments; }
     public function getDocumentRow(int $documentOrder): ?array { return $this->documentRows[$documentOrder] ?? null; }
     public function getDocumentObjectRow(int $documentOrder, bool $purchase = false): ?array { return $purchase ? ($this->purchaseObjectRows[$documentOrder] ?? null) : ($this->objectRows[$documentOrder] ?? null); }
     public function updateSalesCreditDocument(int $documentOrder, string $counterName): bool { return true; }
@@ -117,11 +130,14 @@ class VentasRepositoryStub extends VentasRepository
     public function updateEditedPurchaseCreditDocument(int $documentOrder, string $externalInvoice, int $supplierId, int $establishmentId, string $date): bool { return true; }
     public function closeDocumentPayments(int $documentOrder): array { return [['_result' => 100]]; }
     public function insertAccountDocumentFromBase(array $document, string $counterName, string $label, int $installments = 0, int $installmentDays = 0): int { return 1; }
-    public function findLinkedPurchaseAccountDocument(string $documentCode): ?array { return $this->linkedDocument; }
+    public function findLinkedPurchaseAccountDocument(int $accountOrder, string $documentCode): ?array
+    {
+        return ($this->linkedDocument['orden'] ?? 0) === $accountOrder ? $this->linkedDocument : null;
+    }
     public function updateLinkedPurchaseAccountDocument(int $linkedDocumentId, array $document, int $documentOrder, int $installments, int $installmentDays): bool { return true; }
     public function findCreditMovementByInvoice(int $documentOrder): ?array { return $this->creditMovement; }
     public function updatePurchaseCreditMovement(int $movementId, array $document, int $documentOrder, int $installments, int $installmentDays): bool { return true; }
-    public function hasInitialPurchaseCreditSchedule(int $movementId): bool { return false; }
+    public function hasInitialPurchaseCreditSchedule(int $movementId): bool { return $this->initialScheduleValid; }
     public function rebuildPurchaseCreditInstallments(int $movementId): void
     {
         if ($this->rebuildFails) {
@@ -157,6 +173,8 @@ class VentasServiceTest
         $this->testAssignSalesCreditPayments();
         $this->testAssignPurchaseCreditPayments();
         $this->testUpdatePurchaseCreditPayments();
+        $this->testEditWithoutCreditLinksRollsBack();
+        $this->testLegacyPurchaseReplayMatchesStoredPlanAndPayments();
         $this->testAppliedPurchaseEditIsRejected();
         $this->testInsertSaleProduct();
         $this->testServiceSaleDoesNotTouchStock();
@@ -238,26 +256,98 @@ class VentasServiceTest
         echo "TEST 3: assignPurchaseCreditPayments returns purchase document payload... ";
 
         try {
+            $repository = new VentasRepositoryStub(
+                documentRows: [
+                    321 => ['orden' => 321, 'valorTotal' => 90000, 'idDocumentoFinal' => 'CMP-321'],
+                ],
+                purchaseObjectRows: [321 => ['objeto' => '{"orden":321,"estado":1}']],
+                linkedDocument: ['orden' => 1, 'campo_auxiliar_2' => 3, 'campo_auxiliar_3' => 30],
+                creditMovement: ['id' => 901, 'comprobante' => 1, 'cuotas' => 3, 'plazos' => 30]
+            );
             $service = new VentasService(
                 new Request('POST', [], [], [], []),
                 new VentasServiceAuthContextStub(true),
-                new VentasRepositoryStub(
-                    documentRows: [
-                        321 => ['orden' => 321, 'valorTotal' => 90000, 'establecimiento' => 4, 'caja' => 3, 'fecha' => '2026-04-05', 'hora' => '09:00:00', 'usuario' => 1, 'cod_vendedor' => 0, 'cliente' => 7, 'vendedor' => 0, 'idDocumentoFinal' => 'CMP-321'],
-                    ],
-                    purchaseObjectRows: [
-                        321 => ['objeto' => json_encode(['orden' => 321, 'estado' => 1], JSON_UNESCAPED_UNICODE)],
-                    ],
-                    creditMovement: ['id' => 901, 'comprobante' => 1]
-                )
+                $repository
             );
-
-            $result = $service->assignPurchaseCreditPayments(321, [['idMedioDePago' => 1, 'valorPagado' => 20000]], 3, 30);
-
-            if (($result['data']['documentoFinal']['orden'] ?? 0) !== 321) {
+            $payments = [['idMedioDePago' => 1, 'valorPagado' => 20000]];
+            $result = $service->assignPurchaseCreditPayments(321, $payments, 3, 30, 'alta-321');
+            $retry = $service->assignPurchaseCreditPayments(321, $payments, 3, 30, 'alta-321');
+            if (($retry['data']['documentoFinal']['resumen']['idempotente'] ?? false) !== true) {
+                throw new \RuntimeException('Retry did not return the saved response');
+            }
+            unset($retry['data']['documentoFinal']['resumen']['idempotente']);
+            if (($result['data']['documentoFinal']['orden'] ?? 0) !== 321 || $result !== $retry
+                || $repository->paymentReplacements !== 1 || $repository->rebuiltMovements !== [901]) {
                 throw new \Exception('Unexpected purchase credit response');
             }
+            try {
+                $service->assignPurchaseCreditPayments(321, $payments, 4, 15, 'alta-321');
+                throw new \RuntimeException('A different plan reused the application receipt');
+            } catch (\RuntimeException $exception) {
+                if ($exception->getCode() !== 409 || $repository->commits !== 2) {
+                    throw $exception;
+                }
+            }
 
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testEditWithoutCreditLinksRollsBack(): void
+    {
+        echo "TEST: credit edit requires both matching links before replacing payments... ";
+        try {
+            foreach ([[null, null], [['id' => 900, 'comprobante' => 777], ['orden' => 778]]] as [$movement, $account]) {
+                $repository = new VentasRepositoryStub(
+                    documentRows: [654 => ['orden' => 654, 'idDocumentoFinal' => 'CMP-654']],
+                    linkedDocument: $account,
+                    creditMovement: $movement
+                );
+                $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(), $repository);
+                try {
+                    $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 10]]);
+                    throw new \RuntimeException('Credit edit accepted missing links');
+                } catch (\RuntimeException $exception) {
+                    if ($exception->getCode() !== 409 || $repository->paymentReplacements !== 0
+                        || $repository->commits !== 0 || $repository->rollbacks !== 1) {
+                        throw $exception;
+                    }
+                }
+            }
+            echo "✓ PASSED\n";
+            $this->passCount++;
+        } catch (\Exception $e) {
+            echo "✗ FAILED: {$e->getMessage()}\n";
+            $this->failCount++;
+        }
+    }
+
+    private function testLegacyPurchaseReplayMatchesStoredPlanAndPayments(): void
+    {
+        echo "TEST: old purchase without receipt can only return its persisted plan and payment... ";
+        try {
+            $repository = new VentasRepositoryStub(
+                documentRows: [654 => ['orden' => 654, 'idDocumentoFinal' => 'CMP-654']],
+                purchaseObjectRows: [654 => ['objeto' => '{"orden":654}']],
+                linkedDocument: ['orden' => 777, 'campo_auxiliar_2' => 2, 'campo_auxiliar_3' => 30],
+                creditMovement: ['id' => 900, 'comprobante' => 777, 'cuotas' => 2, 'plazos' => 30],
+                purchaseApplication: [
+                    'id_documento' => 654, 'estado' => 'APLICADA', 'request_id' => 'legacy',
+                    'content_hash' => str_repeat('a', 64),
+                ]
+            );
+            $repository->persistedPayments = [['idMedioDePago' => '2', 'valorPagado' => '10.00', 'referencia' => '']];
+            $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(), $repository);
+            $result = $service->assignPurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 10]], 2, 30);
+            $summary = $result['data']['documentoFinal']['resumen'];
+            if ($summary['request_id'] !== 'legacy' || $summary['num_cuotas'] !== 2
+                || $summary['idempotente'] !== true || $repository->paymentReplacements !== 0) {
+                throw new \RuntimeException('Legacy retry did not use persisted values');
+            }
             echo "✓ PASSED\n";
             $this->passCount++;
         } catch (\Exception $e) {

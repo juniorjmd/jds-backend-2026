@@ -42,115 +42,112 @@ class VentasService
         int $installmentDays = 30,
         string $requestId = ''
     ): array {
-        $this->ensureAuthenticated();
+        $userId = $this->requireAuthenticatedUserId();
         $this->validateDocumentOrder($documentOrder);
+        $this->validatePurchaseCreditPlan($installments, $installmentDays);
         $summary = $this->summarizePayments($payments);
+        $requestId = $this->normalizeRequestId($requestId);
+        $paymentHash = $this->purchaseCreditPaymentHash($payments);
+        $plan = ['num_cuotas' => $installments, 'num_dias_cuotas' => $installmentDays];
+        $fingerprint = hash('sha256', json_encode(
+            [$documentOrder, $installments, $installmentDays, $paymentHash],
+            JSON_THROW_ON_ERROR
+        ));
 
         $repository = $this->repository();
         $repository->beginTransaction();
-
         try {
-            $documentLocked = $repository->lockDocumentForUpdate($documentOrder);
-            if ($documentLocked === null) {
+            $document = $repository->lockDocumentForUpdate($documentOrder);
+            if ($document === null) {
                 throw new \RuntimeException('El documento enviado no existe', 404);
             }
 
-            $payload = $repository->getPurchaseIdempotencyPayload($documentOrder);
-            $contentHash = PurchaseContentCanonicalizer::hash(
-                $payload['document'] ?? [],
-                $payload['lines'] ?? [],
-                $payments
-            );
-            $requestId = $this->normalizeRequestId($requestId);
-            $authResult = $this->authContext->resolve($this->request);
-            $userId = (int) ($authResult['compact_user']['id'] ?? $authResult['user_id'] ?? 0);
+            $byRequest = $repository->getPurchaseApplicationByRequestId($requestId);
+            if ($byRequest !== null && ((int) $byRequest['id_documento'] !== $documentOrder
+                    || $byRequest['estado'] !== 'APLICADA')) {
+                throw new \RuntimeException('El request_id ya fue usado o la solicitud fue reversada', 409);
+            }
+            $application = $byRequest ?? $repository->getPurchaseApplication($documentOrder);
+            $alreadyApplied = ($application['estado'] ?? '') === 'APLICADA';
+            $appliedRequest = $alreadyApplied ? (string) $application['request_id'] : $requestId;
+            $receiptKey = hash('sha256', 'compra_credito_alta:' . $appliedRequest);
+            $receipt = $repository->claimPurchaseCreditRequest($receiptKey, $fingerprint);
 
-            $existingByRequest = $repository->getPurchaseApplicationByRequestId($requestId);
-            if ($existingByRequest !== null) {
-                if ((int) ($existingByRequest['id_documento'] ?? 0) !== $documentOrder
-                    || (string) ($existingByRequest['content_hash'] ?? '') !== $contentHash) {
-                    throw new \RuntimeException('El request_id ya fue usado con otro documento o contenido', 409);
+            if ($alreadyApplied) {
+                [$account, $movement] = $this->requirePurchaseCreditLinks($document);
+                if (!$this->matchesPurchaseCreditPlan($account, $movement, $installments, $installmentDays)) {
+                    throw new \RuntimeException('La compra ya fue aplicada con un calendario distinto', 409);
                 }
-                if (($existingByRequest['estado'] ?? '') === 'APLICADA') {
-                    $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
+                if ($receipt !== null) {
+                    $receipt['data']['documentoFinal']['resumen']['idempotente'] = true;
                     $repository->commitTransaction();
-                    return $this->buildLegacyDocumentResponse($documentoFinal, [
-                        'orden_documento' => $documentOrder,
-                        'tipo_operacion' => 'compra_credito',
-                        'pagos_registrados' => $summary['count'],
-                        'valor_total_pagado' => $summary['total'],
-                        'num_cuotas' => $installments,
-                        'num_dias_cuotas' => $installmentDays,
-                        'request_id' => $requestId,
-                        'content_hash' => $contentHash,
-                        'idempotente' => true,
-                    ]);
+                    return $receipt;
                 }
-                if (($existingByRequest['estado'] ?? '') === 'REVERSADA') {
-                    throw new \RuntimeException('La solicitud fue reversada; inicie una revisión nueva', 409);
+
+                // An application created before receipts is replayable only
+                // when its persisted plan and initial payments match.
+                if ($paymentHash !== $this->purchaseCreditPaymentHash($repository->getDocumentPayments($documentOrder))) {
+                    throw new \RuntimeException('La compra ya fue aplicada con pagos distintos', 409);
+                }
+                $contentHash = (string) $application['content_hash'];
+            } else {
+                if ($receipt !== null) {
+                    throw new \RuntimeException('La respuesta guardada no tiene una aplicación vigente', 409);
+                }
+                $payload = $repository->getPurchaseIdempotencyPayload($documentOrder);
+                $contentHash = PurchaseContentCanonicalizer::hash(
+                    $plan + ($payload['document'] ?? []),
+                    $payload['lines'] ?? [],
+                    $payments
+                );
+                $repository->replaceDocumentPayments($documentOrder, $payments);
+                $repository->setPurchaseApplicationContext($documentOrder, $requestId, $contentHash, 1, $userId);
+                try {
+                    $repository->updatePurchaseCreditDocument($documentOrder);
+                } finally {
+                    $repository->clearPurchaseApplicationContext();
+                }
+
+                $document = $this->requireDocumentRow($documentOrder);
+                $accountOrder = $repository->insertAccountDocumentFromBase(
+                    $document,
+                    'comprobante_cuentas_por_pagar',
+                    'cuenta por pagar desde factura de compra',
+                    $installments,
+                    $installmentDays
+                );
+                [$account, $movement] = $this->requirePurchaseCreditLinks($document);
+                if ((int) $account['orden'] !== $accountOrder
+                    || !$this->matchesPurchaseCreditPlan($account, $movement, $installments, $installmentDays)) {
+                    throw new \RuntimeException('La compra no generó la cartera y el calendario solicitados', 409);
+                }
+                $movementId = (int) $movement['id'];
+                if (!$repository->hasInitialPurchaseCreditSchedule($movementId)) {
+                    $repository->rebuildPurchaseCreditInstallments($movementId);
+                }
+                $applied = $repository->getPurchaseApplicationByRequestId($requestId);
+                if (($applied['estado'] ?? '') !== 'APLICADA' || (int) $applied['id_documento'] !== $documentOrder
+                    || (string) $applied['content_hash'] !== $contentHash) {
+                    throw new \RuntimeException('La compra no registró la aplicación solicitada', 409);
                 }
             }
 
-            $existingByDocument = $repository->getPurchaseApplication($documentOrder);
-            if ($existingByDocument !== null
-                && ($existingByDocument['estado'] ?? '') === 'APLICADA') {
-                if ((string) ($existingByDocument['content_hash'] ?? '') !== $contentHash) {
-                    throw new \RuntimeException('La compra ya fue aplicada con contenido distinto', 409);
-                }
-                $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
-                $repository->commitTransaction();
-                return $this->buildLegacyDocumentResponse($documentoFinal, [
-                    'orden_documento' => $documentOrder,
-                    'tipo_operacion' => 'compra_credito',
-                    'pagos_registrados' => $summary['count'],
-                    'valor_total_pagado' => $summary['total'],
-                    'num_cuotas' => $installments,
-                    'num_dias_cuotas' => $installmentDays,
-                    'request_id' => $requestId,
-                    'content_hash' => $contentHash,
-                    'idempotente' => true,
-                ]);
-            }
-
-            $repository->replaceDocumentPayments($documentOrder, $payments);
-            $repository->setPurchaseApplicationContext(
-                $documentOrder,
-                $requestId,
-                $contentHash,
-                1,
-                $userId
-            );
-
-            $repository->updatePurchaseCreditDocument($documentOrder);
-            $document = $this->requireDocumentRow($documentOrder);
-            $accountDocument = $repository->insertAccountDocumentFromBase(
-                $document,
-                'comprobante_cuentas_por_pagar',
-                'cuenta por pagar desde factura de compra',
-                $installments,
-                $installmentDays
-            );
-            $creditMovement = $repository->findCreditMovementByInvoice($documentOrder);
-            if ($creditMovement === null || (int) ($creditMovement['comprobante'] ?? 0) !== $accountDocument) {
-                throw new \RuntimeException('La compra no generó una cartera vinculada al comprobante.', 409);
-            }
-            $movementId = (int) $creditMovement['id'];
-            if (!$repository->hasInitialPurchaseCreditSchedule($movementId)) {
-                $repository->rebuildPurchaseCreditInstallments($movementId);
-            }
-            $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
-            $repository->commitTransaction();
-
-            return $this->buildLegacyDocumentResponse($documentoFinal, [
+            $response = $this->buildLegacyDocumentResponse($this->fetchDocumentObject($documentOrder, true), [
                 'orden_documento' => $documentOrder,
                 'tipo_operacion' => 'compra_credito',
                 'pagos_registrados' => $summary['count'],
                 'valor_total_pagado' => $summary['total'],
-                'num_cuotas' => $installments,
-                'num_dias_cuotas' => $installmentDays,
-                'request_id' => $requestId,
+                'num_cuotas' => (int) $movement['cuotas'],
+                'num_dias_cuotas' => (int) $movement['plazos'],
+                'request_id' => $appliedRequest,
                 'content_hash' => $contentHash,
             ]);
+            $repository->savePurchaseCreditResponse($receiptKey, $response);
+            $repository->commitTransaction();
+            if ($alreadyApplied) {
+                $response['data']['documentoFinal']['resumen']['idempotente'] = true;
+            }
+            return $response;
         } catch (\Throwable $e) {
             $repository->rollBackTransaction();
             throw $e;
@@ -170,8 +167,11 @@ class VentasService
     ): array {
         $this->ensureAuthenticated();
         $this->validateDocumentOrder($documentOrder);
+        $this->validatePurchaseCreditPlan($installments, $installmentDays);
         $summary = $this->summarizePayments($payments);
         $requestId = trim($requestId);
+        // Older consumers may omit the key. Each valid edit then has its
+        // own transaction; only an explicit key identifies a retry.
         $requestKey = $requestId === '' ? null : hash('sha256', $this->normalizeRequestId($requestId));
         $fingerprint = $requestKey === null ? null : hash('sha256', json_encode([
             $this->requireAuthenticatedUserId(), $documentOrder, $installments,
@@ -189,7 +189,7 @@ class VentasService
             }
 
             if ($requestKey !== null) {
-                $previous = $repository->claimPurchaseCreditEdit($requestKey, $fingerprint);
+                $previous = $repository->claimPurchaseCreditRequest($requestKey, $fingerprint);
                 if ($previous !== null) {
                     $repository->commitTransaction();
                     return $previous;
@@ -204,7 +204,7 @@ class VentasService
                 );
             }
 
-            $creditMovement = $repository->findCreditMovementByInvoice($documentOrder);
+            [$linkedDocument, $creditMovement] = $this->requirePurchaseCreditLinks($documentLocked);
             $repository->replaceDocumentPayments($documentOrder, $payments);
             $repository->updateEditedPurchaseCreditDocument(
                 $documentOrder,
@@ -215,32 +215,16 @@ class VentasService
             );
 
             $document = $this->requireDocumentRow($documentOrder);
-            $linkedDocument = $repository->findLinkedPurchaseAccountDocument((string) ($document['idDocumentoFinal'] ?? ''));
-            if (($linkedDocument === null) !== ($creditMovement === null)
-                || ($creditMovement !== null && (int) ($creditMovement['comprobante'] ?? 0) !== (int) $linkedDocument['orden'])) {
-                throw new \RuntimeException('La cartera y el comprobante de la compra no coinciden.', 409);
-            }
-            if ($linkedDocument !== null) {
-                $repository->updateLinkedPurchaseAccountDocument(
-                    (int) $linkedDocument['orden'],
-                    $document,
-                    $documentOrder,
-                    $installments,
-                    $installmentDays
-                );
-            }
-
-            if ($creditMovement !== null) {
-                $repository->updatePurchaseCreditMovement(
-                    (int) $creditMovement['id'],
-                    $document,
-                    $documentOrder,
-                    $installments,
-                    $installmentDays
-                );
-
-                $repository->rebuildPurchaseCreditInstallments((int) $creditMovement['id']);
-            }
+            $repository->updateLinkedPurchaseAccountDocument(
+                (int) $linkedDocument['orden'],
+                $document,
+                $documentOrder,
+                $installments,
+                $installmentDays
+            );
+            $movementId = (int) $creditMovement['id'];
+            $repository->updatePurchaseCreditMovement($movementId, $document, $documentOrder, $installments, $installmentDays);
+            $repository->rebuildPurchaseCreditInstallments($movementId);
 
             $documentoFinal = $this->fetchDocumentObject($documentOrder, true);
             $response = $this->buildLegacyDocumentResponse($documentoFinal, [
@@ -256,7 +240,7 @@ class VentasService
                 'fecha_documento' => $date,
             ]);
             if ($requestKey !== null) {
-                $repository->savePurchaseCreditEditResponse($requestKey, $response);
+                $repository->savePurchaseCreditResponse($requestKey, $response);
             }
             $repository->commitTransaction();
             return $response;
@@ -457,6 +441,53 @@ class VentasService
         if ($documentOrder <= 0) {
             throw new \RuntimeException('Orden de documento inválida', 422);
         }
+    }
+
+    private function validatePurchaseCreditPlan(int $installments, int $installmentDays): void
+    {
+        if ($installments < 1 || $installmentDays < 0) {
+            throw new \RuntimeException('El número de cuotas o el plazo no es válido', 422);
+        }
+    }
+
+    private function requirePurchaseCreditLinks(array $document): array
+    {
+        $repository = $this->repository();
+        $movement = $repository->findCreditMovementByInvoice((int) $document['orden']);
+        $accountOrder = (int) ($movement['comprobante'] ?? 0);
+        $documentCode = (string) ($document['idDocumentoFinal'] ?? '');
+        $account = $accountOrder > 0 && $documentCode !== ''
+            ? $repository->findLinkedPurchaseAccountDocument($accountOrder, $documentCode)
+            : null;
+        if ($movement === null || $account === null) {
+            throw new \RuntimeException('La compra requiere una cartera y un comprobante vinculados.', 409);
+        }
+        return [$account, $movement];
+    }
+
+    private function matchesPurchaseCreditPlan(array $account, array $movement, int $installments, int $days): bool
+    {
+        return (int) $movement['cuotas'] === $installments && (int) $movement['plazos'] === $days
+            && (int) $account['campo_auxiliar_2'] === $installments && (int) $account['campo_auxiliar_3'] === $days;
+    }
+
+    private function purchaseCreditPaymentHash(array $payments): string
+    {
+        $normalized = [];
+        foreach ($payments as $payment) {
+            if (!is_array($payment) || (float) ($payment['valorPagado'] ?? 0) <= 0) {
+                continue;
+            }
+            $normalized[] = [
+                'idMedioDePago' => (int) ($payment['idMedioDePago'] ?? 0),
+                'valorPagado' => $payment['valorPagado'],
+                'valorTotalAPagar' => $payment['valorTotalAPagar'] ?? 0,
+                'valorRecibido' => $payment['valorRecibido'] ?? 0,
+                'vueltos' => $payment['vueltos'] ?? 0,
+                'referencia' => (string) ($payment['referencia'] ?? ''),
+            ];
+        }
+        return PurchaseContentCanonicalizer::hash([], [], $normalized);
     }
 
     private function summarizePayments(array $payments): array
