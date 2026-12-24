@@ -3,7 +3,10 @@
 -- When rolling back, revoke the grants made on the new routine before dropping
 -- it. Restore the distributor with CREATE OR REPLACE from the backed-up
 -- SHOW CREATE, then compare the definition, context and grants again.
-SET @orq4_previous_sql_mode = @@SESSION.sql_mode;
+SET @orq4_previous_sql_mode = @@SESSION.sql_mode,
+    @orq4_previous_charset = @@SESSION.character_set_client,
+    @orq4_previous_collation = @@SESSION.collation_connection,
+    @orq4_previous_results = @@SESSION.character_set_results;
 DELIMITER //
 
 BEGIN NOT ATOMIC
@@ -16,11 +19,17 @@ BEGIN NOT ATOMIC
         WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE'
           AND ROUTINE_NAME = 'distribuir_abono_en_cuotas_credito'
           AND DEFINER = {{IDENTIDAD_DISTRIBUIDOR}} AND SQL_MODE = {{MODO_DISTRIBUIDOR}}
+          AND CHARACTER_SET_CLIENT = '{{CHARSET_DISTRIBUIDOR}}'
+          AND COLLATION_CONNECTION = '{{COLLATION_DISTRIBUIDOR}}'
           AND SECURITY_TYPE = 'DEFINER' AND SHA2(ROUTINE_DEFINITION, 256) = {{SHA256_CUERPO_DISTRIBUIDOR}}
     ) OR EXISTS (
         SELECT 1 FROM information_schema.ROUTINES
         WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE'
           AND ROUTINE_NAME = 'reconstruir_cuotas_compra_credito'
+    ) OR EXISTS (
+        SELECT 1 FROM mysql.procs_priv
+        WHERE Db = DATABASE() AND Routine_type = 'PROCEDURE'
+          AND Routine_name = 'reconstruir_cuotas_compra_credito'
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Los objetos vigentes difieren del respaldo DBA';
     END IF;
@@ -34,6 +43,7 @@ WHERE Db = DATABASE() AND Routine_type = 'PROCEDURE'
   AND Routine_name = 'distribuir_abono_en_cuotas_credito';
 
 SET SESSION sql_mode = {{MODO_DISTRIBUIDOR}};
+SET NAMES {{CHARSET_DISTRIBUIDOR}} COLLATE {{COLLATION_DISTRIBUIDOR}};
 DELIMITER //
 
 CREATE OR REPLACE DEFINER={{DEFINER_DISTRIBUIDOR}} PROCEDURE distribuir_abono_en_cuotas_credito(
@@ -182,6 +192,7 @@ END//
 
 DELIMITER ;
 SET SESSION sql_mode = {{MODO_RECONSTRUCTOR}};
+SET NAMES {{CHARSET_RECONSTRUCTOR}} COLLATE {{COLLATION_RECONSTRUCTOR}};
 DELIMITER //
 
 CREATE DEFINER={{DEFINER_RECONSTRUCTOR}} PROCEDURE reconstruir_cuotas_compra_credito(IN p_cartera INT)
@@ -276,7 +287,8 @@ BEGIN
 END//
 
 DELIMITER ;
-SET SESSION sql_mode = @orq4_previous_sql_mode;
+SET SESSION sql_mode = @orq4_previous_sql_mode, character_set_client = @orq4_previous_charset,
+    collation_connection = @orq4_previous_collation, character_set_results = @orq4_previous_results;
 GRANT EXECUTE ON PROCEDURE {{ESQUEMA_IDENTIFICADOR}}.reconstruir_cuotas_compra_credito
 TO {{DEFINER_RECONSTRUCTOR}}, {{RUNTIME_CXP}};
 DELIMITER //
@@ -285,9 +297,13 @@ BEGIN NOT ATOMIC
     IF (SELECT COUNT(*) FROM information_schema.ROUTINES
         WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE' AND SECURITY_TYPE = 'DEFINER'
           AND ((ROUTINE_NAME = 'distribuir_abono_en_cuotas_credito'
-                AND DEFINER = {{IDENTIDAD_DISTRIBUIDOR}} AND SQL_MODE = {{MODO_DISTRIBUIDOR}})
+                AND DEFINER = {{IDENTIDAD_DISTRIBUIDOR}} AND SQL_MODE = {{MODO_DISTRIBUIDOR}}
+                AND CHARACTER_SET_CLIENT = '{{CHARSET_DISTRIBUIDOR}}'
+                AND COLLATION_CONNECTION = '{{COLLATION_DISTRIBUIDOR}}')
             OR (ROUTINE_NAME = 'reconstruir_cuotas_compra_credito'
-                AND DEFINER = {{IDENTIDAD_RECONSTRUCTOR}} AND SQL_MODE = {{MODO_RECONSTRUCTOR}}))) <> 2
+                AND DEFINER = {{IDENTIDAD_RECONSTRUCTOR}} AND SQL_MODE = {{MODO_RECONSTRUCTOR}}
+                AND CHARACTER_SET_CLIENT = '{{CHARSET_RECONSTRUCTOR}}'
+                AND COLLATION_CONNECTION = '{{COLLATION_RECONSTRUCTOR}}'))) <> 2
        OR (SELECT COUNT(*) FROM mysql.procs_priv
            WHERE Db = DATABASE() AND Routine_type = 'PROCEDURE'
              AND Routine_name = 'distribuir_abono_en_cuotas_credito') <> (SELECT COUNT(*) FROM orq4_credit_grants_before)

@@ -6,7 +6,7 @@ use App\Core\Tenancy\TenantConfig;
 use App\Core\Tenancy\TenantContext;
 use App\Modules\Documentos\Repositories\DocumentosRepository;
 use App\Modules\Documentos\Services\DocumentosService;
-$db = 'jds_credit_real_offline';
+$db = 'jds_credit_debit_offline';
 $pipe = '\\\\.\\pipe\\JdsOrq4CreditOffline';
 $pdo = new PDO("mysql:host=.;unix_socket=$pipe;dbname=$db;charset=utf8mb4", 'root', '', [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -70,11 +70,11 @@ function refundService(PDO $pdo, string $db): DocumentosService
     };
     return new DocumentosService(new Request('POST', [], [], [], []), $auth, $repository);
 }
-function refundPayload(PDO $pdo, int $quantity): array
+function refundPayload(PDO $pdo, int $quantity, int $lineId = 501): array
 {
     return [
         'idDocF' => $pdo->query('SELECT idDocumentoFinal FROM documentos WHERE orden=501')->fetchColumn(),
-        'pdrReturn' => [['id' => 501, 'cnt' => $quantity]], 'payReturn' => [], 'exedente' => 0,
+        'pdrReturn' => [['id' => $lineId, 'cnt' => $quantity]], 'payReturn' => [], 'exedente' => 0,
     ];
 }
 function assertWallet(PDO $pdo, int $credit, int $paid, int $returned, int $balance): void
@@ -189,3 +189,38 @@ try {
     expect(str_contains($error->getMessage(),'PURCHASE_REVISION_REQUIRED'), 'Unexpected applied-purchase guard failure');
 }
 echo "Same operator opened and closed a payment without mutating the applied purchase\n";
+
+$sourceBefore = $pdo->query('SELECT * FROM documentos WHERE orden=501')->fetch();
+$linesBefore = $pdo->query('SELECT * FROM documentos_listado_productos WHERE orden=501 ORDER BY id')->fetchAll();
+$stockBefore = $pdo->query('SELECT cant_actual,compras,reversiones FROM inv_mst_producto_existencias WHERE id=1')->fetch();
+$pdo->beginTransaction();
+$pdo->query('CALL sp_devolver_producto_nota_debito(502,1)')->closeCursor();
+$pdo->commit();
+expect($stockBefore === $pdo->query('SELECT cant_actual,compras,reversiones FROM inv_mst_producto_existencias WHERE id=1')->fetch(),
+    'A standalone applied-return validation moved inventory');
+$applied = $service->createNotaDebitoDocument(refundPayload($pdo, 1, 502), 'applied-physical');
+$note = (int) $applied['documentId'];
+$entries = $pdo->query("SELECT t.id_cuenta,t.valor_debito,t.valor_credito FROM cnt_transacciones t
+    JOIN cnt_operaciones o ON o.id=t.cod_comprobante WHERE o.idDocumento=$note ORDER BY t.id_cuenta")->fetchAll();
+expect(array_map(static fn(array $row): array => [(int)$row['id_cuenta'], (float)$row['valor_debito'], (float)$row['valor_credito']], $entries)
+    === [[1,10.0,0.0],[2,0.0,2.0],[3,0.0,8.0]], 'The physical note did not reverse the precise VAT and inventory accounts');
+expect((int)$pdo->query("SELECT COUNT(*) FROM cnt_operaciones WHERE idDocumento=$note")->fetchColumn()===1, 'More than one accounting operation per note');
+assertWallet($pdo,$credit,30,30,40);
+try {
+    $service->createNotaDebitoDocument(refundPayload($pdo, 1, 502), 'applied-excess-quantity');
+    throw new RuntimeException('Applied source quantity was reused');
+} catch (RuntimeException $error) {
+    expect($error->getCode() === 422, 'Unexpected quantity failure ' . $error->getMessage());
+}
+$cashPayload = array_replace(refundPayload($pdo, 1, 503), ['exedente'=>2, 'payReturn'=>[['id'=>1,'cnt'=>2]]]);
+$service->createNotaDebitoDocument($cashPayload, 'applied-service-cash');
+assertWallet($pdo,$credit,30,33,37);
+expect($sourceBefore === $pdo->query('SELECT * FROM documentos WHERE orden=501')->fetch()
+    && $linesBefore === $pdo->query('SELECT * FROM documentos_listado_productos WHERE orden=501 ORDER BY id')->fetchAll(),
+    'Debit note modified the source purchase or its lines');
+$stock = $pdo->query('SELECT cant_actual,compras,reversiones FROM inv_mst_producto_existencias WHERE id=1')->fetch();
+expect(array_map('floatval',array_values($stock)) === [47.0,17.0,3.0], 'Physical inventory did not preserve successive return totals');
+expect((int)$pdo->query('SELECT COUNT(*) FROM cnt_operaciones WHERE totalDebito<>totalCredito')->fetchColumn()===0
+    && (int)$pdo->query('SELECT SUM(valor_debito)=SUM(valor_credito) FROM cnt_transacciones')->fetchColumn()===1,
+    'Accounting did not balance per operation and globally');
+echo "Physical and service debit notes passed for an immutable applied purchase, including VAT and split settlement\n";

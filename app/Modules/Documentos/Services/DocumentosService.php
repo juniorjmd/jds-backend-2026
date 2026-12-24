@@ -266,10 +266,6 @@ class DocumentosService
                 }
                 $requestedByLine[$lineId] = ($requestedByLine[$lineId] ?? 0.0) + (float) $item['cant_devuelta'];
             }
-            foreach ($requestedByLine as $lineId => $quantity) {
-                $this->assertReturnQuantity($returnLines[$lineId], $quantity, (int) $lineId);
-            }
-
             $documentId = $this->extractProcedureDocumentId(
                 $repository->createDevolucionByUser($userId, (int) $payload['idDocumentoFinal']),
                 'crearNuevoDocumentoDevolucion'
@@ -371,18 +367,17 @@ class DocumentosService
             );
 
             $totalReturned = 0.0;
-            foreach ($returnItems as $item) {
-                $quantity = (float) ($item['cnt'] ?? 0);
+            foreach ($requestedByLine as $lineId => $quantity) {
+                $line = $returnLines[$lineId];
 
-                $line = $returnLines[(int) $item['id']];
-
-                $this->assertProcedureSuccess(
-                    $repository->returnProductFromNotaDebitoLine((int) $item['id'], $quantity),
+                $returnResult = $this->assertProcedureSuccess(
+                    $repository->returnProductFromNotaDebitoLine($lineId, $quantity),
                     'sp_devolver_producto_nota_debito'
                 );
 
                 $unitPrice = (float) ($line['presioVenta'] ?? 0);
-                $totalReturned += $unitPrice * $quantity;
+                $lineTotal = round($unitPrice * $quantity, 2);
+                $totalReturned += $lineTotal;
 
                 $repository->insertDocumentLine([
                     'orden' => $documentId,
@@ -394,68 +389,40 @@ class DocumentosService
                     'presioSinIVa' => (float) ($line['presioSinIVa'] ?? 0),
                     'IVA' => (float) ($line['IVA'] ?? 0),
                     'cantidadVendida' => $quantity,
-                    'valorTotal' => $unitPrice * $quantity,
+                    'valorTotal' => $lineTotal,
                     'usuario' => $userId,
                     'cant_real_descontada' => $quantity,
                     'id_existencia' => (int) ($line['id_existencia'] ?? 0),
                     'idDocBase' => (int) $line['orden'],
+                    'id_externo_auxiliar' => $lineId,
+                    'val_aux_10' => (int) ($returnResult['revision_origen'] ?? 0),
                     'estado_linea_venta' => 'D',
                 ]);
             }
 
-            $repository->updateDocumentCounterByName($documentId, 'comprobante_nota_debito');
-            $sourceDocument = $repository->getDocumentViewByCode((string) $payload['idDocF']);
-
-            if ($sourceDocument !== null) {
-                $operationId = $repository->insertAccountingOperation(
-                    $userId,
-                    (string) $payload['idDocF'],
-                    (string) ($sourceDocument['nombre'] ?? ''),
-                    (string) ($sourceDocument['descripcion'] ?? ''),
-                    (int) ($sourceDocument['orden'] ?? 0),
-                    (int) ($sourceDocument['cliente'] ?? 0)
-                );
-
-                $excedente = (float) ($payload['exedente'] ?? 0);
-                if ($excedente > 0) {
-                    $repository->insertDebitCreditTransaction(
-                        (int) ($sourceDocument['idCCntCPagar'] ?? 0),
-                        0,
-                        $excedente,
-                        $userId,
-                        $operationId,
-                        'Nota Debito',
-                        (int) ($sourceDocument['cliente'] ?? 0)
-                    );
-                }
-
-                $creditMovement = $repository->getCreditMovementByInvoice((int) ($sourceDocument['orden'] ?? 0));
-                if ($creditMovement !== null) {
-                    $creditAmount = round($totalReturned - $excedente, 2);
-                    if ($creditAmount < 0) {
-                        throw new \RuntimeException('El excedente supera el valor de la devolución.', 422);
-                    }
-                    if ($creditAmount > 0) {
-                        $repository->insertCreditMovementAbono((int) $creditMovement['id'], $userId, $creditAmount, $documentId);
-                    }
-                }
-
-                foreach ((array) ($payload['payReturn'] ?? []) as $item) {
-                    $amount = (float) ($item['cnt'] ?? 0);
-                    if ($amount <= 0) {
-                        continue;
-                    }
-
-                    $repository->insertPaymentReturnTransactionFromMedium(
-                        (int) $item['id'],
-                        $amount,
-                        (int) ($sourceDocument['idCCntCajaGeneral'] ?? 0),
-                        $userId,
-                        $operationId,
-                        (int) ($sourceDocument['cliente'] ?? 0)
-                    );
+            $excedente = round((float) $payload['exedente'], 2);
+            $refundPayments = 0.0;
+            foreach ((array) $payload['payReturn'] as $item) {
+                $amount = round((float) ($item['cnt'] ?? 0), 2);
+                if ($amount > 0) {
+                    $repository->insertDebitNoteRefundMedium($documentId, (int) $item['id'], $amount);
+                    $refundPayments += $amount;
                 }
             }
+            if ($excedente < 0 || $excedente > $totalReturned || round($refundPayments, 2) !== $excedente) {
+                throw new \RuntimeException('Los medios de devolución deben cubrir exactamente el excedente.', 422);
+            }
+
+            $creditMovement = $repository->getCreditMovementByInvoice((int) $sourceDocument['orden']);
+            $creditAmount = round($totalReturned - $excedente, 2);
+            if ($creditAmount > 0 && $creditMovement === null) {
+                throw new \RuntimeException('La devolución requiere una cartera o medios para el valor completo.', 422);
+            }
+            if ($creditAmount > 0) {
+                $repository->insertCreditMovementAbono((int) $creditMovement['id'], $userId, $creditAmount, $documentId);
+            }
+            $repository->updateDocumentCounterByName($documentId, 'comprobante_nota_debito');
+            $repository->assertDebitNoteAccounting($documentId, $totalReturned);
 
             $documentoFinal = $this->fetchDocumentObject($documentId);
             $response = $this->buildDocumentActionResponse('Documento de nota débito generado correctamente', $documentId, $documentoFinal);
@@ -466,6 +433,16 @@ class DocumentosService
             return $response;
         } catch (\Throwable $e) {
             $repository->rollBackTransaction();
+            if ($e instanceof \PDOException) {
+                $databaseError = (int) ($e->errorInfo[1] ?? 0);
+                if ($databaseError === 30021 || $databaseError === 30024) {
+                    throw new \RuntimeException(
+                        (string) ($e->errorInfo[2] ?? 'No se pudo registrar la devolución.'),
+                        $databaseError === 30024 ? 409 : 422,
+                        $e
+                    );
+                }
+            }
             throw $e;
         }
     }

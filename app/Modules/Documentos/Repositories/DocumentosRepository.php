@@ -454,11 +454,11 @@ class DocumentosRepository extends BaseRepository
             'INSERT INTO documentos_listado_productos (
                 idDocBase, orden, idDocumento, idProducto, nombreProducto, presioVenta,
                 porcent_iva, presioSinIVa, IVA, id_externo_auxiliar, cantidadVendida,
-                valorTotal, usuario, cant_real_descontada, id_existencia, estado_linea_venta
+                valorTotal, usuario, cant_real_descontada, id_existencia, estado_linea_venta, val_aux_10
             ) VALUES (
                 :idDocBase, :orden, :idDocumento, :idProducto, :nombreProducto, :presioVenta,
                 :porcent_iva, :presioSinIVa, :IVA, :id_externo_auxiliar, :cantidadVendida,
-                :valorTotal, :usuario, :cant_real_descontada, :id_existencia, :estado_linea_venta
+                :valorTotal, :usuario, :cant_real_descontada, :id_existencia, :estado_linea_venta, :val_aux_10
             )',
             [
                 'idDocBase' => $line['idDocBase'] ?? null,
@@ -477,6 +477,7 @@ class DocumentosRepository extends BaseRepository
                 'cant_real_descontada' => $line['cant_real_descontada'],
                 'id_existencia' => $line['id_existencia'],
                 'estado_linea_venta' => $line['estado_linea_venta'],
+                'val_aux_10' => $line['val_aux_10'] ?? 0,
             ]
         );
 
@@ -567,31 +568,6 @@ class DocumentosRepository extends BaseRepository
         );
     }
 
-    public function insertAccountingOperation(int $userId, string $documentCode, string $documentName, string $documentDescription, int $documentOrder, int $clientId): int
-    {
-        $this->execute(
-            "INSERT INTO cnt_operaciones (
-                usuario, fechaOperacion, fechaCreacion, nombre, descripcion, idDocumento, idPersona
-            ) VALUES (
-                :usuario, NOW(), NOW(),
-                CONCAT('Opr. auto. POS - Mov. Cnt. Nota Debito Pagos','-Doc => ', :codigo),
-                CONCAT('Documento creado desde Nota Debito : ', :nombre, '-', :descripcion, '- Compra => ', :codigoDescripcion),
-                :documento, :persona
-            )",
-            [
-                'usuario' => $userId,
-                'codigo' => $documentCode,
-                'codigoDescripcion' => $documentCode,
-                'nombre' => $documentName,
-                'descripcion' => $documentDescription,
-                'documento' => $documentOrder,
-                'persona' => $clientId,
-            ]
-        );
-
-        return (int) $this->db->lastInsertId();
-    }
-
     public function insertCreditMovementAbono(int $creditMovementId, int $userId, float $totalAbonos, int $comprobante): bool
     {
         $amount = number_format($totalAbonos, 2, '.', '');
@@ -628,49 +604,35 @@ class DocumentosRepository extends BaseRepository
         }
     }
 
-    public function insertDebitCreditTransaction(int $accountId, float $debit, float $credit, int $userId, int $operationId, string $origin, int $thirdPartyId): bool
+    public function insertDebitNoteRefundMedium(int $documentId, int $mediumId, float $amount): void
     {
-        return $this->execute(
-            'INSERT INTO cnt_transacciones (
-                id_cuenta, valor_debito, valor_credito, fecha_transaccion, relacion_tabla,
-                usuario, fecha_ingreso, cod_comprobante, origen_comprobante, cod_tercero
-            ) VALUES (
-                :cuenta, :debito, :credito, NOW(), :tabla,
-                :usuario, NOW(), :comprobante, :origen, :tercero
-            )',
-            [
-                'cuenta' => $accountId,
-                'debito' => $debit,
-                'credito' => $credit,
-                'tabla' => 'documentos',
-                'usuario' => $userId,
-                'comprobante' => $operationId,
-                'origen' => $origin,
-                'tercero' => $thirdPartyId,
-            ]
+        $this->execute(
+            "INSERT INTO documentos_pagos (idDocumento, idMedioDePago, valorPagado, valorTotalAPagar, movimiento, referencia)
+             VALUES (:nota, :medio, :importe, 0, 'E', 'Devolución a proveedor')",
+            ['nota' => $documentId, 'medio' => $mediumId, 'importe' => number_format($amount, 2, '.', '')]
         );
     }
 
-    public function insertPaymentReturnTransactionFromMedium(int $mediumId, float $amount, int $fallbackAccountId, int $userId, int $operationId, int $thirdPartyId): bool
+    public function assertDebitNoteAccounting(int $documentId, float $expectedTotal): void
     {
-        return $this->execute(
-            "INSERT INTO cnt_transacciones (
-                id_cuenta, valor_debito, valor_credito, fecha_transaccion, relacion_tabla,
-                usuario, fecha_ingreso, cod_comprobante, origen_comprobante, cod_tercero
-            )
-            SELECT CASE cuentaContable WHEN 0 THEN :fallback ELSE cuentaContable END,
-                   :debito, 0, NOW(), 'documentos',
-                   :usuario, NOW(), :comprobante, 'Nota Debito', :tercero
-            FROM vw_medios
-            WHERE id = :medio",
-            [
-                'fallback' => $fallbackAccountId,
-                'debito' => $amount,
-                'usuario' => $userId,
-                'comprobante' => $operationId,
-                'tercero' => $thirdPartyId,
-                'medio' => $mediumId,
-            ]
+        $result = $this->fetchOne(
+            'SELECT COUNT(*) AS operaciones,
+                    COALESCE(SUM(asiento.debito), 0) AS debito,
+                    COALESCE(SUM(asiento.credito), 0) AS credito,
+                    COALESCE(SUM(asiento.debito <> asiento.credito), 0) AS descuadres
+             FROM (
+                 SELECT o.id, COALESCE(SUM(t.valor_debito), 0) AS debito, COALESCE(SUM(t.valor_credito), 0) AS credito
+                 FROM cnt_operaciones o
+                 LEFT JOIN cnt_transacciones t ON t.cod_comprobante = o.id
+                 WHERE o.idDocumento = :nota
+                 GROUP BY o.id
+             ) asiento',
+            ['nota' => $documentId]
         );
+        $total = number_format($expectedTotal, 2, '.', '');
+        if ((int) ($result['operaciones'] ?? 0) !== 1 || (int) ($result['descuadres'] ?? 0) !== 0
+            || (string) $result['debito'] !== $total || (string) $result['credito'] !== $total) {
+            throw new \RuntimeException('El asiento de la nota débito no concilia con su valor.', 422);
+        }
     }
 }

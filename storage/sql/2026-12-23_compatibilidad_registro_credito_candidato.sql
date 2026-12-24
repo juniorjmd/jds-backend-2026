@@ -46,6 +46,13 @@ BEGIN NOT ATOMIC
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Los objetos del borrador de pago difieren del respaldo SEG-005';
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.ROUTINES
+        WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_NAME = 'sp_generar_movimientos_nota_debito'
+          AND DEFINER = {{IDENTIDAD_QA}} AND SHA2(ROUTINE_DEFINITION, 256) = '{{HUELLA_7}}'
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'La rutina contable difiere del respaldo SEG-005';
+    END IF;
 END//
 DELIMITER ;
 SET @codex_mode = @@SESSION.sql_mode, @codex_charset = @@SESSION.character_set_client,
@@ -68,7 +75,8 @@ BEGIN
     SET v_revision = COALESCE(@jds_purchase_revision, 1);
 
     IF new.tipoDocumentoFinal != old.tipoDocumentoFinal THEN
-        IF NOT (getIdContadorByName('Pagos_cuenta_por_pagar') <=> new.tipoDocumentoFinal) THEN
+        IF NOT (getIdContadorByName('Pagos_cuenta_por_pagar') <=> new.tipoDocumentoFinal)
+           AND NOT (getIdContadorByName('comprobante_nota_debito') <=> new.tipoDocumentoFinal) THEN
             SET SQL_SAFE_UPDATES = 0;
             UPDATE documentos_pagos
             SET refDoc = new.idDocumentoFinal
@@ -90,7 +98,7 @@ BEGIN
               AND nombre NOT IN ('cotizacion','eliminado','domicilio','Borrador','EnBlanco',
                                  'comprobante_cuentas_por_pagar','cuentas_por_pagar',
                                  'comprobante_compras','Pagos_cuenta_por_pagar',
-                                 'compra_activa','comprovante_nota_debito')) > 0 THEN
+                                 'compra_activa','comprovante_nota_debito','comprobante_nota_debito')) > 0 THEN
             CALL sp_generar_movimientos_cuenta_pagos(new.orden);
         END IF;
 
@@ -202,101 +210,217 @@ DELIMITER ;
 
 SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'; SET NAMES utf8mb4 COLLATE utf8mb4_unicode_520_ci;
 DELIMITER //
-CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} PROCEDURE `sp_devolver_producto_nota_debito`( in _id_linea_devolucion int , in _cnt  DECIMAL(16,2) )
+CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} PROCEDURE sp_devolver_producto_nota_debito(
+    IN p_linea INT, IN p_cantidad DECIMAL(16,2)
+)
+MODIFIES SQL DATA
+SQL SECURITY DEFINER
 BEGIN
-  declare existenciaId , _movimiento int ;
-  declare cntDevolucion decimal(10 , 2 );
-     DECLARE errorCode INT;
-   declare  _nombre_esta ,  _descripcion_esta ,  _idDocumentoFinal text;
-    declare    v_idCCntCxPagar, v_idCCnttIvaCompra,  v_idCCntCajaGeneral, _idTercero , p_idDocumento, _idUsuario int;
+    DECLARE origen INT DEFAULT NULL;
+    DECLARE origen_bloqueado INT;
+    DECLARE existencia INT;
+    DECLARE disponible DECIMAL(16,2);
+    DECLARE devuelto DECIMAL(16,2) DEFAULT 0;
+    DECLARE revision_aplicada INT;
 
-    DECLARE errorMessage VARCHAR(255);
-    declare _total , _iva , _total_S_iva decimal(16,2) ;
+    IF NOT @@in_transaction THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30022, MESSAGE_TEXT = 'La devolución requiere transacción';
+    END IF;
+    SELECT orden, id_existencia, cant_real_descontada INTO origen, existencia, disponible
+    FROM documentos_listado_productos WHERE id = p_linea AND estado_linea_venta = 'A' FOR UPDATE;
+    IF origen IS NULL OR p_cantidad IS NULL OR p_cantidad <= 0 THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'Línea o cantidad de devolución inválida';
+    END IF;
+    SELECT orden INTO origen_bloqueado FROM documentos WHERE orden = origen FOR UPDATE;
+    SELECT COALESCE(MAX(revision), 0) INTO revision_aplicada FROM documentos_compra_aplicaciones
+    WHERE id_documento = origen AND estado = 'APLICADA' FOR UPDATE;
 
-    DECLARE EXIT HANDLER FOR SQLEXCEPTION
-    BEGIN
+    IF revision_aplicada > 0 THEN
+        IF EXISTS (
+            SELECT 1 FROM documentos_listado_productos d
+            JOIN documentos n ON n.orden = d.orden
+            LEFT JOIN documentos_listado_productos fuente
+                   ON fuente.id = d.id_externo_auxiliar AND fuente.orden = origen
+            WHERE d.idDocBase = origen AND d.estado_linea_venta = 'D'
+              AND n.tipoDocumentoFinal = getIdContadorByName('comprobante_nota_debito')
+              AND fuente.id IS NULL
+        ) THEN
+            SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30024, MESSAGE_TEXT = 'Hay devoluciones previas sin línea de origen';
+        END IF;
+        SELECT COALESCE(SUM(d.cant_real_descontada), 0) INTO devuelto
+        FROM documentos_listado_productos d
+        JOIN documentos n ON n.orden = d.orden
+        WHERE d.idDocBase = origen AND d.id_externo_auxiliar = p_linea AND d.estado_linea_venta = 'D'
+          AND d.val_aux_10 = revision_aplicada
+          AND n.tipoDocumentoFinal = getIdContadorByName('comprobante_nota_debito')
+        FOR UPDATE;
+    END IF;
+    IF p_cantidad > disponible - devuelto THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'La devolución supera la cantidad disponible';
+    END IF;
 
-        GET DIAGNOSTICS CONDITION 1 errorCode = MYSQL_ERRNO, errorMessage = MESSAGE_TEXT;
+    IF revision_aplicada = 0 THEN
+        UPDATE documentos_listado_productos
+        SET cant_real_descontada = cant_real_descontada - p_cantidad WHERE id = p_linea;
+    END IF;
+    -- Applied purchases reverse inventory when the note is closed and its
+    -- operation is posted. A standalone validation cannot move their stock.
+    IF revision_aplicada = 0 AND existencia > 0 THEN
+        UPDATE inv_mst_producto_existencias
+        SET cant_actual = cant_actual - p_cantidad, compras = compras - p_cantidad,
+            reversiones = reversiones + p_cantidad
+        WHERE id = existencia AND cant_actual >= p_cantidad AND compras >= p_cantidad;
+        IF ROW_COUNT() <> 1 THEN
+            SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'Existencia insuficiente para devolver la compra';
+        END IF;
+    END IF;
+    SELECT 100 AS _result, 'ok' AS msg, revision_aplicada AS revision_origen;
+END//
 
-        select errorCode as _result , errorMessage as msg ;
-    END;
+CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} PROCEDURE sp_generar_movimientos_nota_debito(IN p_nota INT)
+MODIFIES SQL DATA
+SQL SECURITY DEFINER
+BEGIN
+    DECLARE factura INT DEFAULT NULL;
+    DECLARE cuenta_pagar INT;
+    DECLARE cuenta_iva INT;
+    DECLARE cuenta_caja INT;
+    DECLARE tercero INT;
+    DECLARE usuario_nota INT;
+    DECLARE operacion INT;
+    DECLARE total_nota DECIMAL(24,2);
+    DECLARE iva_nota DECIMAL(24,2);
+    DECLARE importe_cartera DECIMAL(24,2);
+    DECLARE importe_medios DECIMAL(24,2);
+    DECLARE invalido INT;
+    DECLARE lineas INT;
+    DECLARE revision_aplicada INT;
+    DECLARE id_existencia_nota INT;
+    DECLARE cantidad_existencia DECIMAL(24,2);
+    DECLARE existencias_agotadas BOOLEAN DEFAULT FALSE;
+    DECLARE existencias CURSOR FOR
+        SELECT id_existencia, SUM(cant_real_descontada)
+        FROM documentos_listado_productos
+        WHERE orden = p_nota AND estado_linea_venta = 'D' AND id_existencia > 0
+        GROUP BY id_existencia ORDER BY id_existencia;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET existencias_agotadas = TRUE;
 
+    IF NOT @@in_transaction THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30022, MESSAGE_TEXT = 'La contabilización requiere transacción';
+    END IF;
+    SELECT MIN(idDocBase) INTO factura
+    FROM documentos_listado_productos WHERE orden = p_nota AND estado_linea_venta = 'D'
+    HAVING COUNT(DISTINCT idDocBase) = 1;
+    IF COALESCE(factura, 0) <= 0 OR EXISTS (SELECT 1 FROM cnt_operaciones WHERE idDocumento = p_nota) THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30024, MESSAGE_TEXT = 'Nota sin documento de origen único o ya contabilizada';
+    END IF;
+    SELECT origen.idCCntCPagar, origen.idCCntIvaCompra, origen.idCCntCajaGeneral, origen.cliente, nota.usuario
+    INTO cuenta_pagar, cuenta_iva, cuenta_caja, tercero, usuario_nota
+    FROM documentos nota JOIN vw_documentos origen ON origen.orden = factura
+    WHERE nota.orden = p_nota AND nota.tipoDocumentoFinal = getIdContadorByName('comprobante_nota_debito');
+    IF usuario_nota IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'La nota débito no está cerrada';
+    END IF;
+    SELECT COALESCE(MAX(revision), 0) INTO revision_aplicada
+    FROM documentos_compra_aplicaciones WHERE id_documento = factura AND estado = 'APLICADA' FOR UPDATE;
 
+    SELECT COUNT(*), COALESCE(SUM(d.valorTotal), 0), COALESCE(SUM(d.total_IVA), 0),
+           COUNT(CASE WHEN fuente.id IS NULL OR d.idDocBase <> factura OR d.estado_linea_venta <> 'D'
+                        OR d.val_aux_10 <> revision_aplicada OR NOT (d.id_existencia <=> fuente.id_existencia)
+                        OR d.cant_real_descontada <= 0 OR d.total_IVA < 0 OR d.total_IVA > d.valorTotal
+                        OR (d.valorTotal > d.total_IVA AND COALESCE(p.idCuentaContable, 0) <= 0)
+                      THEN 1 END)
+    INTO lineas, total_nota, iva_nota, invalido
+    FROM documentos_listado_productos d
+    LEFT JOIN documentos_listado_productos fuente
+           ON fuente.id = d.id_externo_auxiliar AND fuente.orden = factura AND fuente.idProducto = d.idProducto
+    LEFT JOIN vw_inv_mst_producto p ON p.id = d.idProducto
+    WHERE d.orden = p_nota;
+    IF lineas = 0 OR invalido > 0 OR total_nota <= 0 OR (iva_nota > 0 AND COALESCE(cuenta_iva, 0) <= 0) THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'La nota tiene líneas o cuentas contables inválidas';
+    END IF;
+    IF revision_aplicada > 0 AND EXISTS (
+        SELECT 1
+        FROM documentos_listado_productos actual
+        JOIN documentos_listado_productos fuente ON fuente.id = actual.id_externo_auxiliar
+        WHERE actual.orden = p_nota
+        GROUP BY fuente.id, fuente.cant_real_descontada
+        HAVING COUNT(*) <> 1 OR SUM(actual.cant_real_descontada) + (
+            SELECT COALESCE(SUM(previo.cant_real_descontada), 0)
+            FROM documentos_listado_productos previo
+            WHERE previo.id_externo_auxiliar = fuente.id AND previo.val_aux_10 = revision_aplicada
+              AND previo.orden <> p_nota AND previo.estado_linea_venta = 'D'
+              AND EXISTS (SELECT 1 FROM cnt_operaciones o WHERE o.idDocumento = previo.orden)
+        ) > fuente.cant_real_descontada
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'La nota supera la cantidad autorizada';
+    END IF;
 
-   SELECT ( (presioVenta - IVA ) *  _cnt  ) as total_sin_iva ,
-   ( ( IVA ) *   _cnt   ) as total_iva ,
-   ( (presioVenta ) *  _cnt   )  total  , cant_real_descontada , id_existencia , orden
-  into   _total_S_iva , _iva , _total ,
-  cntDevolucion , existenciaId , p_idDocumento
- FROM documentos_listado_productos where id  = _id_linea_devolucion ;
+    SELECT COALESCE(SUM(a.totalAbonos), 0) INTO importe_cartera
+    FROM mst_mov_credito_abonos a JOIN mst_mov_credito c ON c.id = a.id_cartera
+    WHERE a.comprobante = p_nota AND a.origen = 'devolucion' AND c.idFacturaVenta = factura;
+    SELECT COALESCE(SUM(p.valorPagado), 0),
+           COUNT(CASE WHEN p.valorPagado <= 0 OR m.id IS NULL
+                      OR COALESCE(NULLIF(m.cuentaContable, 0), cuenta_caja, 0) <= 0 THEN 1 END)
+    INTO importe_medios, invalido
+    FROM documentos_pagos p LEFT JOIN vw_medios m ON m.id = p.idMedioDePago
+    WHERE p.idDocumento = p_nota AND p.movimiento = 'E';
+    IF invalido > 0 OR importe_cartera + importe_medios <> total_nota
+       OR (importe_cartera > 0 AND COALESCE(cuenta_pagar, 0) <= 0) THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'Los medios y la cartera no cubren el valor de la nota';
+    END IF;
 
-    select  idCCntCPagar,  idCCntIvaCompra, idCCntCajaGeneral,
-                cliente  , nombre , descripcion ,idDocumentoFinal , usuario
-        into  v_idCCntCxPagar, v_idCCnttIvaCompra, v_idCCntCajaGeneral,
-        _idTercero ,
-         _nombre_esta ,  _descripcion_esta ,  _idDocumentoFinal , _idUsuario
-    FROM vw_documentos where orden = p_idDocumento;
+    INSERT INTO cnt_operaciones (usuario, fechaOperacion, fechaCreacion, nombre, descripcion, idDocumento, idPersona)
+    VALUES (usuario_nota, NOW(), NOW(), 'Nota débito de compra', CONCAT('Devolución de compra ', factura), p_nota, tercero);
+    SET operacion = LAST_INSERT_ID();
 
+    IF importe_cartera > 0 THEN
+        INSERT INTO cnt_transacciones (id_cuenta, valor_debito, valor_credito, fecha_transaccion,
+            relacion_tabla, usuario, fecha_ingreso, cod_comprobante, origen_comprobante, cod_tercero)
+        VALUES (cuenta_pagar, importe_cartera, 0, NOW(), 'documentos', usuario_nota, NOW(), operacion, 'Nota Debito', tercero);
+    END IF;
+    INSERT INTO cnt_transacciones (id_cuenta, valor_debito, valor_credito, fecha_transaccion,
+        relacion_tabla, usuario, fecha_ingreso, cod_comprobante, origen_comprobante, cod_tercero)
+    SELECT COALESCE(NULLIF(m.cuentaContable, 0), cuenta_caja), p.valorPagado, 0, NOW(),
+           'documentos', usuario_nota, NOW(), operacion, 'Nota Debito', tercero
+    FROM documentos_pagos p JOIN vw_medios m ON m.id = p.idMedioDePago
+    WHERE p.idDocumento = p_nota AND p.movimiento = 'E';
 
-          select coalesce(max(id), 0 )  into _movimiento
-          from cnt_operaciones where idDocumento =p_idDocumento and nombre like '%Nota Debito%';
-          select _movimiento;
-          if _movimiento = 0 then
+    IF iva_nota > 0 THEN
+        INSERT INTO cnt_transacciones (id_cuenta, valor_debito, valor_credito, fecha_transaccion,
+            relacion_tabla, usuario, fecha_ingreso, cod_comprobante, origen_comprobante, cod_tercero)
+        VALUES (cuenta_iva, 0, iva_nota, NOW(), 'documentos', usuario_nota, NOW(), operacion, 'Nota Debito', tercero);
+    END IF;
+    INSERT INTO cnt_transacciones (id_cuenta, valor_debito, valor_credito, fecha_transaccion,
+        relacion_tabla, usuario, fecha_ingreso, cod_comprobante, origen_comprobante, cod_tercero)
+    SELECT p.idCuentaContable, 0, SUM(d.valorTotal - d.total_IVA), NOW(),
+           'documentos', usuario_nota, NOW(), operacion, 'Nota Debito', tercero
+    FROM documentos_listado_productos d JOIN vw_inv_mst_producto p ON p.id = d.idProducto
+    WHERE d.orden = p_nota AND d.estado_linea_venta = 'D'
+    GROUP BY p.idCuentaContable HAVING SUM(d.valorTotal - d.total_IVA) > 0;
 
-				insert into cnt_operaciones (
-					   usuario, fechaOperacion, fechaCreacion, nombre, descripcion, idDocumento , idPersona)
-				values ( _idUsuario ,now() , now(),
-				   concat( 'Opr. auto. POS - Mov. inventario Nota Debito','-Doc => ',_idDocumentoFinal ) ,
-				   concat('Documento creado desde Nota Debito : ', _nombre_esta , '-', _descripcion_esta , '- Compra => ',_idDocumentoFinal)
-				   ,p_idDocumento , _idTercero ) ;
-                     select max(id)  into _movimiento
-					from cnt_operaciones where idDocumento =p_idDocumento and nombre like '%Nota Debito%';
-
-           end if;
-
-           	insert into cnt_transacciones
-			(  id_cuenta,  valor_debito,valor_credito, fecha_transaccion,
-			relacion_tabla,   usuario, fecha_ingreso,  cod_comprobante, origen_comprobante , cod_tercero)
-			values
-			( v_idCCntCxPagar , _total ,  0 , now()  ,
-			'documentos',   _idUsuario ,  now() , _movimiento ,'venta' , _idTercero);
-
-
-
-			insert into cnt_transacciones
-			(  id_cuenta,  valor_debito,valor_credito, fecha_transaccion,
-			relacion_tabla,   usuario, fecha_ingreso,  cod_comprobante, origen_comprobante  , cod_tercero)
-			values
-			( v_idCCnttIvaCompra  , 0, _iva , now()  ,
-			'documentos',   _idUsuario ,  now() , _movimiento ,'nota_credito' , _idTercero );
-
-
-           insert into cnt_transacciones
-			(  id_cuenta,  valor_debito,valor_credito, fecha_transaccion,
-			relacion_tabla,   usuario, fecha_ingreso,  cod_comprobante, origen_comprobante , cod_tercero)
-			SELECT idCuentaContable , 0 , (     presioSinIVa * cant_real_descontada )  , now()
-            , 'documentos',   _idUsuario ,  now() , _movimiento ,'nota_credito' , _idTercero
-				FROM  documentos_listado_productos
-				  left join vw_inv_mst_producto_existencias_resumen
-				  on vw_inv_mst_producto_existencias_resumen.id = documentos_listado_productos.idProducto
-			  WHERE   orden = p_idDocumento   and estado_linea_venta = 'D' ;
-
-  update documentos_listado_productos
-  set cant_real_descontada = cant_real_descontada - _cnt
-   where id  = _id_linea_devolucion ;
-
-   select * from  documentos_listado_productos
-   where id  = _id_linea_devolucion ;
-
-
-  update inv_mst_producto_existencias
-  set   cant_actual = cant_actual - _cnt  ,
-  compras = compras - _cnt ,
-  reversiones = reversiones + _cnt
-  where id = existenciaId ;
-
-
-  select 100 as _result ,  'ok' as msg;
+    IF NOT EXISTS (SELECT 1 FROM cnt_operaciones
+                   WHERE id = operacion AND totalDebito = total_nota AND totalCredito = total_nota) THEN
+        SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'El asiento de la nota débito no concilia';
+    END IF;
+    IF revision_aplicada > 0 THEN
+        SET existencias_agotadas = FALSE;
+        OPEN existencias;
+        revertir_existencias: LOOP
+            FETCH existencias INTO id_existencia_nota, cantidad_existencia;
+            IF existencias_agotadas THEN
+                LEAVE revertir_existencias;
+            END IF;
+            UPDATE inv_mst_producto_existencias
+            SET cant_actual = cant_actual - cantidad_existencia, compras = compras - cantidad_existencia,
+                reversiones = reversiones + cantidad_existencia
+            WHERE id = id_existencia_nota AND cant_actual >= cantidad_existencia AND compras >= cantidad_existencia;
+            IF ROW_COUNT() <> 1 THEN
+                SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'Existencia insuficiente para cerrar la nota';
+            END IF;
+        END LOOP;
+        CLOSE existencias;
+    END IF;
 END//
 DELIMITER ;
 

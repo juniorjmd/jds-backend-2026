@@ -153,14 +153,13 @@ class DocumentosRepositoryStub extends DocumentosRepository
     public function updateExpenseDocumentMetadata(int $documentId, int $clientId, float $value): bool { return true; }
     public function updateDocumentToDelivery(int $documentId): bool { return true; }
     public function changeDocumentBox(int $boxId, int $userId, int $documentId): bool { return true; }
-    public function insertAccountingOperation(int $userId, string $documentCode, string $documentName, string $documentDescription, int $documentOrder, int $clientId): int { return 900; }
     public function insertCreditMovementAbono(int $creditMovementId, int $userId, float $totalAbonos, int $comprobante): bool
     {
         $this->creditRefunds[] = [$creditMovementId, $userId, $totalAbonos, $comprobante];
         return true;
     }
-    public function insertDebitCreditTransaction(int $accountId, float $debit, float $credit, int $userId, int $operationId, string $origin, int $thirdPartyId): bool { return true; }
-    public function insertPaymentReturnTransactionFromMedium(int $mediumId, float $amount, int $fallbackAccountId, int $userId, int $operationId, int $thirdPartyId): bool { return true; }
+    public function insertDebitNoteRefundMedium(int $documentId, int $mediumId, float $amount): void {}
+    public function assertDebitNoteAccounting(int $documentId, float $expectedTotal): void {}
     public function executeResumenProcedure(string $procedure, array $params): array { return $this->summaryResults[$procedure] ?? []; }
     public function findSalesDocumentOrdersByCustomerSearch(string $search): array { return $this->customerOrders; }
     public function lockDocumentForUpdate(int $documentId): ?array { return $this->documentRows[$documentId] ?? null; }
@@ -879,7 +878,7 @@ class DocumentosServiceTest
                 ]],
                 'payReturn' => [[
                     'id' => 5,
-                    'cnt' => 3000,
+                    'cnt' => 2000,
                 ]],
                 'exedente' => 2000,
             ];
