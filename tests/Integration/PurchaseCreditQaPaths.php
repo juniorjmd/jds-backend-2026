@@ -198,7 +198,10 @@ $pdo->query('CALL sp_devolver_producto_nota_debito(502,1)')->closeCursor();
 $pdo->commit();
 expect($stockBefore === $pdo->query('SELECT cant_actual,compras,reversiones FROM inv_mst_producto_existencias WHERE id=1')->fetch(),
     'A standalone applied-return validation moved inventory');
-$applied = $service->createNotaDebitoDocument(refundPayload($pdo, 1, 502), 'applied-physical');
+$appliedPayload = refundPayload($pdo, 1, 502);
+$applied = $service->createNotaDebitoDocument($appliedPayload, 'applied-physical');
+expect($service->createNotaDebitoDocument($appliedPayload, 'applied-physical') === $applied,
+    'Applied physical return replay changed the receipt');
 $note = (int) $applied['documentId'];
 $entries = $pdo->query("SELECT t.id_cuenta,t.valor_debito,t.valor_credito FROM cnt_transacciones t
     JOIN cnt_operaciones o ON o.id=t.cod_comprobante WHERE o.idDocumento=$note ORDER BY t.id_cuenta")->fetchAll();
@@ -215,12 +218,17 @@ try {
 $cashPayload = array_replace(refundPayload($pdo, 1, 503), ['exedente'=>2, 'payReturn'=>[['id'=>1,'cnt'=>2]]]);
 $service->createNotaDebitoDocument($cashPayload, 'applied-service-cash');
 assertWallet($pdo,$credit,30,33,37);
+$next = paymentDraft($pdo,$credit,5,2);
+closePayment($pdo,$next);
+assertWallet($pdo,$credit,35,33,32);
 expect($sourceBefore === $pdo->query('SELECT * FROM documentos WHERE orden=501')->fetch()
     && $linesBefore === $pdo->query('SELECT * FROM documentos_listado_productos WHERE orden=501 ORDER BY id')->fetchAll(),
     'Debit note modified the source purchase or its lines');
 $stock = $pdo->query('SELECT cant_actual,compras,reversiones FROM inv_mst_producto_existencias WHERE id=1')->fetch();
 expect(array_map('floatval',array_values($stock)) === [47.0,17.0,3.0], 'Physical inventory did not preserve successive return totals');
 expect((int)$pdo->query('SELECT COUNT(*) FROM cnt_operaciones WHERE totalDebito<>totalCredito')->fetchColumn()===0
+    && (int)$pdo->query('SELECT COUNT(*) FROM (SELECT cod_comprobante FROM cnt_transacciones GROUP BY cod_comprobante
+        HAVING SUM(valor_debito)<>SUM(valor_credito)) AS unbalanced')->fetchColumn()===0
     && (int)$pdo->query('SELECT SUM(valor_debito)=SUM(valor_credito) FROM cnt_transacciones')->fetchColumn()===1,
     'Accounting did not balance per operation and globally');
 echo "Physical and service debit notes passed for an immutable applied purchase, including VAT and split settlement\n";
