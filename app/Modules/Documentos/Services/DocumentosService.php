@@ -324,16 +324,10 @@ class DocumentosService
         $repository->beginTransaction();
 
         try {
-            if ($requestKey !== null) {
-                $receipt = $repository->claimPurchaseCreditRequest($requestKey, $fingerprint);
-                if ($receipt !== null) {
-                    $repository->commitTransaction();
-                    return $receipt;
-                }
-            }
-
             $sourceDocument = $repository->getDocumentViewByCode((string) $payload['idDocF']);
-            if ($sourceDocument === null) {
+            $scopes = array_map('intval', array_column($this->authContext->getUserSalesWarehouseScopes($userId, true), 'idBodega'));
+            $sourceWarehouse = (int) ($sourceDocument['idBodegaStock'] ?? 0);
+            if ($sourceWarehouse <= 0 || !in_array($sourceWarehouse, $scopes, true)) {
                 throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
             }
             $returnItems = array_values(array_filter(
@@ -346,7 +340,9 @@ class DocumentosService
             $returnLines = $this->authorizeAndLockReturnLines(
                 $userId,
                 $repository,
-                array_map(static fn (array $item): int => (int) ($item['id'] ?? 0), $returnItems)
+                array_map(static fn (array $item): int => (int) ($item['id'] ?? 0), $returnItems),
+                $sourceWarehouse,
+                $scopes
             );
             $requestedByLine = [];
             foreach ($returnItems as $item) {
@@ -356,6 +352,13 @@ class DocumentosService
                     throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
                 }
                 $requestedByLine[$lineId] = ($requestedByLine[$lineId] ?? 0.0) + (float) $item['cnt'];
+            }
+            if ($requestKey !== null) {
+                $receipt = $repository->claimPurchaseCreditRequest($requestKey, $fingerprint);
+                if ($receipt !== null) {
+                    $repository->commitTransaction();
+                    return $receipt;
+                }
             }
             foreach ($requestedByLine as $lineId => $quantity) {
                 $this->assertReturnQuantity($returnLines[$lineId], $quantity, (int) $lineId);
@@ -858,10 +861,12 @@ class DocumentosService
     private function authorizeAndLockReturnLines(
         int $userId,
         DocumentosRepository $repository,
-        array $lineIds
+        array $lineIds,
+        int $sourceWarehouse = 0,
+        ?array $scopes = null
     ): array {
         $candidateLines = [];
-        $warehouseIds = [];
+        $warehouseIds = $sourceWarehouse > 0 ? [$sourceWarehouse => true] : [];
         $serviceProductsWithoutExistence = [];
         foreach (array_unique($lineIds) as $lineId) {
             $lineId = (int) $lineId;
@@ -897,14 +902,8 @@ class DocumentosService
                 throw new \RuntimeException('No se puede determinar la bodega de la devolución', 403);
             }
 
-            $hasWarehouseAccess = false;
-            foreach ($this->authContext->getUserSalesWarehouseScopes($userId) as $scope) {
-                if ((int) ($scope['idBodega'] ?? 0) === $warehouseId) {
-                    $hasWarehouseAccess = true;
-                    break;
-                }
-            }
-            if (!$hasWarehouseAccess) {
+            $scopes ??= array_map('intval', array_column($this->authContext->getUserSalesWarehouseScopes($userId), 'idBodega'));
+            if (!in_array($warehouseId, $scopes, true)) {
                 throw new \RuntimeException('No tiene acceso al documento de devolución', 403);
             }
 

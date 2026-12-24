@@ -92,6 +92,7 @@ class VentasRepositoryStub extends VentasRepository
     {
         return $this->documentRows[$documentOrder] ?? null;
     }
+    public function getPurchaseWarehouseIds(int $documentOrder, int $establishmentId): array { return [1, 2]; }
     public function getPurchaseIdempotencyPayload(int $documentOrder): array
     {
         return [

@@ -53,6 +53,15 @@ BEGIN NOT ATOMIC
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'La rutina contable difiere del respaldo SEG-005';
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'documentos_BEFORE_INSERT'
+          AND DEFINER = {{IDENTIDAD_QA}} AND SHA2(ACTION_STATEMENT, 256) = '{{HUELLA_8}}'
+          AND ACTION_ORDER = 1 AND SQL_MODE = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'
+          AND CHARACTER_SET_CLIENT = 'utf8mb4' AND COLLATION_CONNECTION = 'utf8mb4_unicode_520_ci'
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El trigger inicial de documentos difiere del respaldo SEG-005';
+    END IF;
 END//
 DELIMITER ;
 SET @codex_mode = @@SESSION.sql_mode, @codex_charset = @@SESSION.character_set_client,
@@ -503,6 +512,102 @@ CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} TRIGGER `documentos_listado_pro
 		valorIVA = valorIVA + new.total_IVA,
 		valorTotal = new.valorTotal + valorTotal  where orden = new.orden ;
 
+END//
+DELIMITER ;
+
+SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'; SET NAMES utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+DELIMITER //
+CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} TRIGGER `documentos_BEFORE_INSERT` BEFORE INSERT ON `documentos` FOR EACH ROW BEGIN
+
+ DECLARE _id_cierre_activo INT;
+    DECLARE _id_cierre_p_activo INT;
+    DECLARE cont2 INT;
+    DECLARE _id_medio_pago_efectivo INT;
+    DECLARE _id_establecimiento INT;
+    DECLARE prefijo VARCHAR(45);
+    DECLARE idFinalEstablecido VARCHAR(45);
+    DECLARE idCont INT;
+    DECLARE _nom_tip_documento VARCHAR(45);
+    DECLARE numContadores INT;
+    DECLARE idEmpleado BIGINT;
+    DECLARE personaVendedor BIGINT;
+
+ IF getIdContadorByName('comprobante_cuentas_por_pagar') <> new.tipoDocumentoFinal  then
+	set new.fecha = curdate();
+end if;
+	set new.hora = curtime();
+SELECT idPersona INTO personaVendedor FROM usuarios WHERE ID = NEW.usuario;
+SELECT COALESCE((SELECT id FROM vw_mst_per_empleados_vendedores
+                 WHERE idPersona = personaVendedor), 0) INTO idEmpleado;
+IF idEmpleado = 0 THEN
+    INSERT INTO mst_per_empleados (tipo, idPersona, monto_dia, usuario_creacion)
+    VALUES ((SELECT id FROM mst_per_empleados_tipos WHERE nombre = 'vendedor'),
+            personaVendedor, 1000, NEW.usuario)
+    ON DUPLICATE KEY UPDATE idPersona = VALUES(idPersona);
+
+    -- Read the current row after the unique-key wait, even at REPEATABLE READ.
+    SET idEmpleado = NULL;
+    SELECT e.id INTO idEmpleado
+    FROM mst_per_empleados e
+    JOIN mst_per_empleados_tipos t ON t.id = e.tipo
+    WHERE e.idPersona = personaVendedor AND t.nombre LIKE '%vendedor%'
+    LIMIT 1 FOR UPDATE;
+    IF idEmpleado IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'La persona no tiene un empleado vendedor válido';
+    END IF;
+END IF;
+
+set new.vendedor = idEmpleado ;
+set new.cod_vendedor  = idEmpleado ;
+set new.cliente = coalesce(new.cliente ,
+ coalesce((SELECT par_id FROM parametros where cod_parametro = 'ID_CLIENTE_GENERICO'),0));
+
+set new.id_cliente = new.cliente ;
+ SELECT COUNT(0) INTO numContadores
+        FROM contadores
+        WHERE estado = getEstado('A')
+          AND establecimiento = new.establecimiento
+          AND tipoContador = new.tipoDocumentoFinal;
+
+        IF numContadores > 0 THEN
+             SELECT id, contador + 1, codContador INTO idCont, cont2, prefijo
+                FROM contadores
+                WHERE estado = getEstado('A')
+                  AND establecimiento = new.establecimiento
+                  AND tipoContador = new.tipoDocumentoFinal;
+        ELSE
+            INSERT INTO contadores
+            (codContador, establecimiento, contador, contador_real_establecimiento, estado, tipoContador, usuario)
+            VALUES (
+                CONCAT(getPrefijoContadorByName(new.tipoDocumentoFinal ),new.establecimiento),
+                new.establecimiento,
+                1,
+                1,
+                getEstado('A'),
+                new.tipoDocumentoFinal,
+                1
+            );
+
+            SELECT id, contador + 1, codContador INTO idCont, cont2, prefijo
+            FROM contadores
+            WHERE estado = getEstado('A')
+              AND establecimiento = new.establecimiento
+              AND tipoContador = new.tipoDocumentoFinal;
+        END IF;
+
+          SET idFinalEstablecido = CONCAT(TRIM(prefijo), '-', cont2);
+
+
+        SET SQL_SAFE_UPDATES = 0;
+        UPDATE contadores
+        SET contador = contador + 1,
+            contador_real_establecimiento = contador_real_establecimiento + 1
+        WHERE id = idCont;
+        SET SQL_SAFE_UPDATES = 1;
+
+
+        SET new.idConsecutivo = idCont;
+        SET new.idDocumentoFinal = idFinalEstablecido;
 END//
 DELIMITER ;
 

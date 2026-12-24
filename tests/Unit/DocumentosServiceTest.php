@@ -861,6 +861,7 @@ class DocumentosServiceTest
                         'descripcion' => 'Factura de prueba',
                         'orden' => 33,
                         'cliente' => 8,
+                        'idBodegaStock' => 5,
                         'idCCntCPagar' => 99,
                         'idCCntCajaGeneral' => 100,
                     ],

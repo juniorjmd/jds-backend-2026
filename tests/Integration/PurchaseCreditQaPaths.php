@@ -4,14 +4,22 @@ require __DIR__ . '/../../vendor/autoload.php';
 use App\Core\Http\Request;
 use App\Core\Tenancy\TenantConfig;
 use App\Core\Tenancy\TenantContext;
+use App\Modules\Auth\Repositories\AuthRepository;
 use App\Modules\Documentos\Repositories\DocumentosRepository;
 use App\Modules\Documentos\Services\DocumentosService;
+use App\Modules\Ventas\Repositories\VentasRepository;
+use App\Modules\Ventas\Services\VentasService;
 $db = 'jds_credit_debit_offline';
 $pipe = '\\\\.\\pipe\\JdsOrq4CreditOffline';
-$pdo = new PDO("mysql:host=.;unix_socket=$pipe;dbname=$db;charset=utf8mb4", 'root', '', [
+$pdo = connectReplica(($argv[1] ?? '') === 'seller' ? 'codex_credit_runtime' : 'root');
+function connectReplica(string $user): PDO
+{
+    global $pipe, $db;
+    return new PDO("mysql:host=.;unix_socket=$pipe;dbname=$db;charset=utf8mb4", $user, '', [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     PDO::ATTR_EMULATE_PREPARES => false,
-]);
+    ]);
+}
 $identity = $pdo->query('SELECT DATABASE() db, @@skip_networking offline,@@datadir datadir')->fetch();
 if ($identity['db'] !== $db || (int) $identity['offline'] !== 1
     || basename(rtrim(str_replace('\\', '/', $identity['datadir']), '/')) !== 'orq4-mariadb-offline') {
@@ -59,8 +67,26 @@ function closePayment(PDO $pdo, int $id): void
         throw $error;
     }
 }
-function refundService(PDO $pdo, string $db): DocumentosService
+function runtimeContext(PDO $pdo, string $db): TenantContext
 {
+    $tenant = new TenantConfig('qa-fixture', true, ['localhost'], ['http://localhost'], '.', 3306, $db, 'codex_credit_runtime', 'unused');
+    return new TenantContext($tenant, $pdo);
+}
+function runtimeAuth(TenantContext $context): object
+{
+    return new class(new AuthRepository($context)) {
+        public function __construct(private AuthRepository $repository) {}
+        public function resolve(Request $request): array {return ['success' => true, 'compact_user' => ['id' => 1]];}
+        public function getUserWarehouseScopes(int $userId, bool $lock = false): array {return $this->repository->getUserWarehouseScopes($userId, $lock);}
+        public function getUserSalesWarehouseScopes(int $userId, bool $lock = false): array {return $this->repository->getUserSalesWarehouseScopes($userId, $lock);}
+    };
+}
+function refundService(PDO $pdo, string $db, bool $actualScopes = false): DocumentosService
+{
+    if ($actualScopes) {
+        $context = runtimeContext($pdo, $db);
+        return new DocumentosService(new Request('POST', [], [], [], []), runtimeAuth($context), new DocumentosRepository($context));
+    }
     $tenant = new TenantConfig('qa-fixture', true, ['localhost'], ['http://localhost'], '.', 3306, $db, 'root', 'unused');
     $repository = new DocumentosRepository(new TenantContext($tenant, $pdo));
     $auth = new class {
@@ -124,6 +150,24 @@ if (($argv[1] ?? '') === 'pay') {
 if (($argv[1] ?? '') === 'refund') {
     refundService($pdo, $db)->createNotaDebitoDocument(refundPayload($pdo, 1), 'fixture-concurrent-refund');
     echo "worker completed\n";
+    exit;
+}
+
+if (($argv[1] ?? '') === 'seller') {
+    try {
+        $receipt = refundService($pdo, $db, true)->createNotaDebitoDocument(refundPayload($pdo, 1, 502), $argv[2]);
+        echo json_encode(['status' => 200, 'receipt' => $receipt], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+    } catch (RuntimeException $error) {
+        if ($error->getCode() !== 422) {
+            throw $error;
+        }
+        echo json_encode(['status' => 422, 'reason' => $error->getMessage()], JSON_THROW_ON_ERROR);
+    }
+    exit;
+}
+
+if (($argv[1] ?? '') === 'delta') {
+    require __DIR__ . '/PurchaseCreditJournalDelta.php';
     exit;
 }
 

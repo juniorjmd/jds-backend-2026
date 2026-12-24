@@ -51,7 +51,7 @@ final class AuthRepository extends BaseRepository
         );
     }
 
-    public function getUserWarehouseScopes(int $userId): array
+    public function getUserWarehouseScopes(int $userId, bool $lock = false): array
     {
         if ($userId <= 0) {
             return [];
@@ -60,12 +60,12 @@ final class AuthRepository extends BaseRepository
         return $this->fetchAll(
             'SELECT id_bodega AS idBodega
              FROM rel_usuario_bodegas
-             WHERE id_usuario = :usuario AND estado = 1',
+             WHERE id_usuario = :usuario AND estado = 1' . ($lock ? ' LOCK IN SHARE MODE' : ''),
             ['usuario' => $userId]
         );
     }
 
-    public function getUserSalesWarehouseScopes(int $userId): array
+    public function getUserSalesWarehouseScopes(int $userId, bool $lock = false): array
     {
         if ($userId <= 0) {
             return [];
@@ -75,7 +75,7 @@ final class AuthRepository extends BaseRepository
             'SELECT DISTINCT c.idBodegaStock AS idBodega
              FROM rel_usuario_cajas r
              INNER JOIN vw_cajas c ON c.id = r.idCaja
-             WHERE r.idUsuario = :usuario AND c.idBodegaStock > 0',
+             WHERE r.idUsuario = :usuario AND c.idBodegaStock > 0' . ($lock ? ' LOCK IN SHARE MODE' : ''),
             ['usuario' => $userId]
         );
     }

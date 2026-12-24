@@ -1,10 +1,12 @@
 param(
     [Parameter(Mandatory)][string]$Artifact,
     [Parameter(Mandatory)][string]$Supplement,
+    [Parameter(Mandatory)][string]$AuthReference,
     [Parameter(Mandatory)][string]$MariaDbBin,
     [Parameter(Mandatory)][string]$DataDirectory,
     [Parameter(Mandatory)][string]$Php,
-    [Parameter(Mandatory)][string]$PhpIni
+    [Parameter(Mandatory)][string]$PhpIni,
+    [switch]$FullRegression
 )
 $ErrorActionPreference='Stop'
 $OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -63,11 +65,48 @@ try {
   Write-Output "Loaded $($objects.Count) real SEG-005 and SEG-006 definitions"
   $mode = "'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'"
   Sql ((Get-Content (Join-Path $PSScriptRoot 'PurchaseCreditQADistributorBaseline.sql') -Raw).Replace('{{DEFINER_QA_1}}',$principal))
+  # Previously published definitions for the authorization and purchase projections outside SEG-005/006.
+  if((Get-FileHash -LiteralPath $AuthReference).Hash -ne 'C38581C4884C08E6D1EB4159F3F972638245300FE578A583804ECF921350FF68'){
+      throw 'Unexpected authorization reference'
+  }
+  $auth = Get-Content -LiteralPath $AuthReference -Raw | ConvertFrom-Json -AsHashtable
+  $tables = @($auth.tables | Where-Object {$_.name -in @('rel_usuario_bodegas','rel_usuario_cajas')})
+  if($tables.Count -ne 2){throw 'Missing authorization tables in reference'}
+  foreach($table in $tables){Sql ($table.create_table + ';')}
+  $viewSource = Get-Content "$backend/storage/sql/2026-12-03_restaurar_vistas_jds_carwash.sql" -Raw
+  foreach($view in @('vw_cajas','vw_obj_documentos_compra')){
+      $ddl = [regex]::Match($viewSource,"(?ms)^CREATE OR REPLACE ALGORITHM = UNDEFINED SQL SECURITY DEFINER VIEW ``$view`` AS\r?\n[^\r\n]+;")
+      if(!$ddl.Success){throw "Missing reference definition for $view"}
+      Sql ($ddl.Value.Replace(' SQL SECURITY', " DEFINER=$principal SQL SECURITY"))
+  }
   Sql "GRANT EXECUTE ON PROCEDURE $db.distribuir_abono_en_cuotas_credito TO $runtime;"
+  Sql "GRANT SELECT ON $db.rel_usuario_bodegas TO $runtime;
+       GRANT SELECT ON $db.rel_usuario_cajas TO $runtime;
+       GRANT SELECT ON $db.vw_cajas TO $runtime;
+       GRANT SELECT ON $db.vw_documentos TO $runtime;
+       GRANT SELECT ON $db.vw_obj_documentos TO $runtime;
+       GRANT SELECT ON $db.vw_obj_documentos_compra TO $runtime;
+       GRANT SELECT ON $db.establecimiento TO $runtime;
+       GRANT SELECT ON $db.inv_bodegas TO $runtime;
+       GRANT SELECT ON $db.inv_mst_producto TO $runtime;
+       GRANT SELECT ON $db.inv_mst_producto_existencias TO $runtime;
+       GRANT SELECT ON $db.cnt_operaciones TO $runtime;
+       GRANT SELECT ON $db.cnt_transacciones TO $runtime;
+       GRANT SELECT ON $db.documentos_compra_aplicaciones TO $runtime;
+       GRANT SELECT, INSERT ON $db.mst_mov_credito_abonos TO $runtime;
+       GRANT SELECT ON $db.mst_mov_credito TO $runtime;
+       GRANT SELECT, UPDATE ON $db.documentos TO $runtime;
+       GRANT SELECT, INSERT ON $db.documentos_listado_productos TO $runtime;
+       GRANT SELECT, INSERT, DELETE ON $db.documentos_pagos TO $runtime;
+       GRANT EXECUTE ON FUNCTION $db.getIdContadorByName TO $runtime;
+       GRANT EXECUTE ON PROCEDURE $db.crearNuevoDocumentoNotaDebito TO $runtime;
+       GRANT EXECUTE ON PROCEDURE $db.sp_devolver_producto_nota_debito TO $runtime;
+       GRANT EXECUTE ON PROCEDURE $db.crearNuevoDocumentoAbonoCxP TO $runtime;"
   $names = @(
       'TRIGGER:documentos_AFTER_UPDATE', 'PROCEDURE:sp_devolver_producto_nota_debito',
       'VIEW:vw_documentos_pagos', 'VIEW:vw_obj_documentos_pagos', 'PROCEDURE:crearNuevoDocumentoAbonoCxP',
-      'TRIGGER:documentos_listado_productos_AFTER_INSERT', 'PROCEDURE:sp_generar_movimientos_nota_debito'
+      'TRIGGER:documentos_listado_productos_AFTER_INSERT', 'PROCEDURE:sp_generar_movimientos_nota_debito',
+      'TRIGGER:documentos_BEFORE_INSERT'
   )
   $newTriggers = @(
       'mst_mov_credito_abonos_after_insert_registro',
@@ -88,12 +127,17 @@ try {
           'VIEW' { return Query "SELECT SHA2(VIEW_DEFINITION,256) FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='$name'" }
       }
   }
-  function BackupDefinition([string]$key) {
+  function ShowDefinition([string]$key) {
       $kind,$name = $key -split ':',2
       [xml]$xml = (& "$dbbin/mariadb.exe" @client --xml $db -e "SHOW CREATE $kind $name") -join "`n"
       if($LASTEXITCODE -ne 0){throw "SHOW CREATE failed for $key"}
       $fields = @{}
       foreach($field in $xml.resultset.row.field){$fields[$field.GetAttribute('name')] = $field.InnerText}
+      return $fields
+  }
+  function BackupDefinition([string]$key) {
+      $kind = ($key -split ':',2)[0]
+      $fields = ShowDefinition $key
       $definition = if($kind -eq 'TRIGGER'){$fields['SQL Original Statement']}else{$fields["Create $($kind.Substring(0,1))$($kind.Substring(1).ToLowerInvariant())"]}
       if(!$definition){throw "No SHOW CREATE for $key"}
       $restore = $definition -replace '^CREATE ', 'CREATE OR REPLACE '
@@ -102,7 +146,12 @@ try {
       $collation = $fields['collation_connection']
       return "SET SESSION sql_mode='$sqlMode'; SET NAMES $charset COLLATE $collation;`nDELIMITER //`n$restore//`nDELIMITER ;"
   }
-  function Snapshot {
+  function TableDdl([string]$name) {
+      $ddl = (ShowDefinition "TABLE:$name")['Create Table']
+      if(!$ddl){throw "Missing table DDL for $name"}
+      return ($ddl -replace ' AUTO_INCREMENT=\d+', '')
+  }
+  function Snapshot([switch]$RetainedJournal) {
       $schema = Query @"
 SELECT object_type, name, body_hash, owner, creation_mode, client_charset, connection_collation, gate
 FROM (
@@ -124,7 +173,18 @@ FROM (
 ) metadata ORDER BY object_type, name;
 "@
       $grants = Query "SELECT User,Host,Routine_name,Proc_priv FROM mysql.procs_priv WHERE Db=DATABASE() ORDER BY User,Host,Routine_name; SHOW GRANTS FOR $principal; SHOW GRANTS FOR $runtime"
-      return (@($schema) + @($grants)) -join "`n"
+      $snapshot = foreach($row in $schema){
+          $fields = $row -split "`t"
+          if($fields[0] -eq 'TABLE'){
+              if($RetainedJournal -and $fields[1] -eq 'documentos_compra_ediciones'){continue}
+              $fields[2] = Fingerprint (TableDdl $fields[1])
+          }
+          $fields -join "`t"
+      }
+      return (@($snapshot) + @($grants | Sort-Object)) -join "`n"
+  }
+  function Fingerprint([string]$definition) {
+      return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($definition))).ToLowerInvariant()
   }
   $baseline = Snapshot
   $backup = @{}
@@ -150,6 +210,20 @@ FROM (
   for($i=0;$i -lt $names.Count;$i++){$patch=$patch.Replace("{{HUELLA_$($i+1)}}",(ObjectHash $names[$i]))}
   $journal = Get-Content "$backend/storage/sql/2026-12-18_compra_edicion_idempotencia_candidato.sql" -Raw
 
+  $journalKey = 'TABLE:documentos_compra_ediciones'
+  $package = $replaced + @('PROCEDURE:reconstruir_cuotas_compra_credito', $journalKey) +
+      @($newTriggers | ForEach-Object {"TRIGGER:$_"})
+  function JournalContents {
+      return (Query 'SELECT request_key,fingerprint,SHA2(response_json,256) FROM documentos_compra_ediciones ORDER BY request_key') -join "`n"
+  }
+  function CommercialChecksums {
+      return (Query 'CHECKSUM TABLE documentos, documentos_listado_productos, documentos_pagos,
+          mst_mov_credito, mst_mov_credito_cuotas, mst_mov_credito_abonos, cnt_operaciones,
+          cnt_transacciones, inv_mst_producto_existencias, documentos_compra_aplicaciones') -join "`n"
+  }
+  function GrantJournal {
+      Sql "GRANT SELECT, INSERT, UPDATE ON $db.documentos_compra_ediciones TO $runtime"
+  }
   function RestorePackage {
       foreach($name in $newTriggers){Sql "DROP TRIGGER IF EXISTS $name"}
       # Restore the JSON view before the underlying view. Preserve existing direct grants via OR REPLACE.
@@ -162,32 +236,47 @@ FROM (
       }
       Sql 'DROP PROCEDURE IF EXISTS reconstruir_cuotas_compra_credito;'
       Sql $backup[$replaced[0]]
+      $retained = $false
       if((Query "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='documentos_compra_ediciones'") -ne '0'){
-          if((Query 'SELECT COUNT(*) FROM documentos_compra_ediciones') -ne '0'){throw 'Restore must preserve non-empty journal'}
-          Sql 'DROP TABLE documentos_compra_ediciones'
+          Sql "REVOKE SELECT, INSERT, UPDATE ON $db.documentos_compra_ediciones FROM $runtime"
+          $retained = (Query 'SELECT COUNT(*) FROM documentos_compra_ediciones') -ne '0'
+          if(!$retained){Sql 'DROP TABLE documentos_compra_ediciones'}
       }
-      if((Snapshot) -cne $baseline){throw 'Baseline definitions, context or grants were not restored'}
+      if((Snapshot -RetainedJournal:$retained) -cne $baseline){throw 'Baseline definitions, context or grants were not restored'}
   }
   function InstallPackage {
       Sql $journal
+      GrantJournal
       Sql $distribution
       Sql $registration
       Sql $patch
       $after = Snapshot
-      foreach($key in $replaced){
+      $actual = [ordered]@{}
+      foreach($key in $package){
           $prefix = $key.Replace(':',"`t") + "`t"
-          $old = ($baseline -split "`n" | Where-Object {$_.StartsWith($prefix)}) -split "`t"
           $new = ($after -split "`n" | Where-Object {$_.StartsWith($prefix)}) -split "`t"
-          if($new.Count -ne 8 -or $old.Count -ne 8 -or $new[2] -eq $old[2] -or
-             ($new[3..7] -join "`t") -cne ($old[3..7] -join "`t")){
+          if($new.Count -ne 8){throw "Postflight object missing or ambiguous: $key"}
+          $actual[$key] = $new[2..7]
+      }
+      $expectedPath = Join-Path $PSScriptRoot 'PurchaseCreditQaExpectedCatalog.json'
+      $expected = Get-Content -LiteralPath $expectedPath -Raw | ConvertFrom-Json -AsHashtable
+      if($expected.Count -ne $package.Count){throw 'Postflight expected perimeter mismatch'}
+      foreach($key in $package){
+          if(($actual[$key] -join "`t") -cne ($expected[$key] -join "`t")){
               throw "Postflight fingerprint or creation context mismatch: $key"
           }
       }
-      $total = Query "SELECT (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN ('mst_mov_credito','mst_mov_credito_abonos')) + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_NAME='reconstruir_cuotas_compra_credito') + (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='documentos_compra_ediciones' AND ENGINE='InnoDB')"
-      if($total -ne '5'){throw 'Postflight new objects mismatch'}
+      $expectedGrant = (Query "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES
+          WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='documentos_compra_ediciones'
+            AND GRANTEE=CONCAT(QUOTE('codex_credit_runtime'),'@',QUOTE('localhost'))
+            AND IS_GRANTABLE='NO' AND PRIVILEGE_TYPE IN ('SELECT','INSERT','UPDATE')")
+      $totalJournalGrants = Query "SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES
+          WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='documentos_compra_ediciones'"
+      if($expectedGrant -ne '3' -or $totalJournalGrants -ne '3'){throw 'Postflight journal privileges mismatch'}
   }
 
   Sql $journal
+  GrantJournal
   Sql $distribution
   # Simulated interruption after DDL already committed, before registration and compatibility.
   RestorePackage
@@ -203,12 +292,35 @@ FROM (
   $runtimeError=Join-Path $data 'codex006-runtime.err'
   'START TRANSACTION; CALL reconstruir_cuotas_compra_credito(999); ROLLBACK;' | & "$dbbin/mariadb.exe" @runtimeClient $db 2> $runtimeError
   if($LASTEXITCODE -eq 0 -or (Get-Content $runtimeError -Raw) -notmatch 'ERROR 30021'){throw 'Runtime did not reach the routine contract'}
-  'SELECT id FROM mst_mov_credito;' | & "$dbbin/mariadb.exe" @runtimeClient $db 2> $runtimeError
-  if($LASTEXITCODE -eq 0 -or (Get-Content $runtimeError -Raw) -notmatch 'ERROR 1142'){throw 'Runtime table privileges are excessive'}
-  Write-Output 'Routine EXECUTE allowed and direct SELECT denied'
+  foreach($statement in @(
+      'SELECT ID FROM usuarios',
+      'UPDATE inv_mst_producto_existencias SET cant_actual=0 WHERE id=0',
+      'DELETE FROM documentos_compra_ediciones WHERE request_key=REPEAT(0,64)',
+      'CREATE TABLE codex_denied (id INT)'
+  )){
+      "$statement;" | & "$dbbin/mariadb.exe" @runtimeClient $db 2> $runtimeError
+      if($LASTEXITCODE -eq 0 -or (Get-Content $runtimeError -Raw) -notmatch 'ERROR 1142'){
+          throw "Runtime privileges were not denied as expected: $statement"
+      }
+  }
+  Write-Output 'Restricted runtime: routine EXECUTE allowed; user reads, direct stock writes, journal deletion and DDL denied'
   Sql (Get-Content (Join-Path $PSScriptRoot 'PurchaseCreditQaSeed.sql') -Raw)
-  & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php')
+  if($FullRegression){
+      & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php')
+  }else{
+      & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php') delta
+  }
   if($LASTEXITCODE -ne 0){throw 'Integration failed'}
+  $savedReceipts = JournalContents
+  $savedJournalDdl = TableDdl 'documentos_compra_ediciones'
+  $commercial = CommercialChecksums
+  if(!$savedReceipts){throw 'Expected confirmed journal entries before restore'}
+  RestorePackage
+  if((JournalContents) -cne $savedReceipts -or (TableDdl 'documentos_compra_ediciones') -cne $savedJournalDdl){
+      throw 'Populated journal data or DDL changed during restoration'
+  }
+  if((CommercialChecksums) -cne $commercial){throw 'DDL restoration changed confirmed business data'}
+  Write-Output 'Populated journal, business data, restored catalog and grants matched'
 } finally {
  if(!$server.HasExited){
     & "$dbbin/mariadb-admin.exe" --no-defaults --protocol=PIPE --socket=JdsOrq4CreditOffline -u root shutdown

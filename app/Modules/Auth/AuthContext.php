@@ -168,14 +168,14 @@ final class AuthContext
         ];
     }
 
-    public function getUserWarehouseScopes(int $userId): array
+    public function getUserWarehouseScopes(int $userId, bool $lock = false): array
     {
-        return $this->repository->getUserWarehouseScopes($userId);
+        return $this->repository->getUserWarehouseScopes($userId, $lock);
     }
 
-    public function getUserSalesWarehouseScopes(int $userId): array
+    public function getUserSalesWarehouseScopes(int $userId, bool $lock = false): array
     {
-        return $this->repository->getUserSalesWarehouseScopes($userId);
+        return $this->repository->getUserSalesWarehouseScopes($userId, $lock);
     }
 
     private function hasResourcePermission(array $permissionRows, string $resource): bool

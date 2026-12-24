@@ -33,6 +33,24 @@ class VentasRepository extends BaseRepository
         );
     }
 
+    public function getPurchaseWarehouseIds(int $documentOrder, int $establishmentId): array
+    {
+        $rows = $this->fetchAll(
+            'SELECT COALESCE(b.id, 0) AS warehouse_id
+             FROM (SELECT :establecimiento AS id) AS destino
+             LEFT JOIN establecimiento e ON e.id = destino.id
+             LEFT JOIN inv_bodegas b ON b.id = e.idBodegaStock AND b.estado = 1
+             UNION
+             SELECT COALESCE(b.id, 0)
+             FROM documentos_listado_productos l
+             LEFT JOIN inv_mst_producto_existencias i ON i.id = l.id_existencia AND i.id_producto = l.idProducto
+             LEFT JOIN inv_bodegas b ON b.id = i.id_bodega AND b.estado = 1
+             WHERE l.orden = :documento AND l.id_existencia > 0',
+            ['establecimiento' => $establishmentId, 'documento' => $documentOrder]
+        );
+        return array_map('intval', array_column($rows, 'warehouse_id'));
+    }
+
     public function getPurchaseIdempotencyPayload(int $documentOrder): array
     {
         $document = $this->fetchOne(

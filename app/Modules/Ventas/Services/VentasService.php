@@ -61,6 +61,7 @@ class VentasService
             if ($document === null) {
                 throw new \RuntimeException('El documento enviado no existe', 404);
             }
+            $this->assertPurchaseCreditScope($userId, $documentOrder, (int) ($document['establecimiento'] ?? 0));
 
             $byRequest = $repository->getPurchaseApplicationByRequestId($requestId);
             if ($byRequest !== null && ((int) $byRequest['id_documento'] !== $documentOrder
@@ -165,7 +166,7 @@ class VentasService
         string $date = '',
         string $requestId = ''
     ): array {
-        $this->ensureAuthenticated();
+        $userId = $this->requireAuthenticatedUserId();
         $this->validateDocumentOrder($documentOrder);
         $this->validatePurchaseCreditPlan($installments, $installmentDays);
         $summary = $this->summarizePayments($payments);
@@ -174,7 +175,7 @@ class VentasService
         // own transaction; only an explicit key identifies a retry.
         $requestKey = $requestId === '' ? null : hash('sha256', $this->normalizeRequestId($requestId));
         $fingerprint = $requestKey === null ? null : hash('sha256', json_encode([
-            $this->requireAuthenticatedUserId(), $documentOrder, $installments,
+            $userId, $documentOrder, $installments,
             $installmentDays, $externalInvoice, $supplierId, $establishmentId, $date,
             PurchaseContentCanonicalizer::hash([], [], $payments),
         ], JSON_THROW_ON_ERROR));
@@ -187,6 +188,7 @@ class VentasService
             if ($documentLocked === null) {
                 throw new \RuntimeException('El documento enviado no existe', 404);
             }
+            $this->assertPurchaseCreditScope($userId, $documentOrder, (int) ($documentLocked['establecimiento'] ?? 0), $establishmentId);
 
             if ($requestKey !== null) {
                 $previous = $repository->claimPurchaseCreditRequest($requestKey, $fingerprint);
@@ -395,6 +397,18 @@ class VentasService
 
         if (!($authResult['success'] ?? false)) {
             throw new \RuntimeException('Usuario no autenticado', 401);
+        }
+    }
+
+    private function assertPurchaseCreditScope(int $userId, int $documentOrder, int $establishmentId, int $destinationId = 0): void
+    {
+        $allowed = array_map('intval', array_column($this->authContext->getUserWarehouseScopes($userId, true), 'idBodega'));
+        $required = $this->repository()->getPurchaseWarehouseIds($documentOrder, $establishmentId);
+        if ($destinationId > 0 && $destinationId !== $establishmentId) {
+            $required = array_merge($required, $this->repository()->getPurchaseWarehouseIds($documentOrder, $destinationId));
+        }
+        if ($required === [] || in_array(0, $required, true) || array_diff($required, $allowed) !== []) {
+            throw new \RuntimeException('No tiene acceso a las bodegas de la compra', 403);
         }
     }
 

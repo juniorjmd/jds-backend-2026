@@ -1,0 +1,114 @@
+{
+  "PROCEDURE:distribuir_abono_en_cuotas_credito": [
+    "ee64fe3be9f52babf08a517f723c8fdc84491436adf0a747bb70dd7c0a61210c",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "TRIGGER:documentos_AFTER_UPDATE": [
+    "437e61b4f9fe550ca50be2ba31b81efdce8daa4180253bd4ec4a107b007b8e63",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "AFTER/UPDATE/1"
+  ],
+  "PROCEDURE:sp_devolver_producto_nota_debito": [
+    "714fb80452b8ac88ba3e4d424a8edba68c1bca020a6501e0998a48a448d59e3c",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "VIEW:vw_documentos_pagos": [
+    "f18c0a5226e016cdeefd061c46f7181fb625105e34531fb4aa69c1e0ba24a922",
+    "codex_credit_definer@localhost",
+    "",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "DEFINER"
+  ],
+  "VIEW:vw_obj_documentos_pagos": [
+    "fcfc581d5196f5b9f4621f6d33af501ac598c3cc16b90ad5cd2e4789251a77a2",
+    "codex_credit_definer@localhost",
+    "",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "DEFINER"
+  ],
+  "PROCEDURE:crearNuevoDocumentoAbonoCxP": [
+    "290e4ba7cf0742b90c209507833a9de627583068e9e85ebc0ce7d97e87f97565",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "TRIGGER:documentos_listado_productos_AFTER_INSERT": [
+    "aa736c4a5e3fba09ba78a1e0f4a23c229849804f9881e192541ee1379063bded",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "AFTER/INSERT/1"
+  ],
+  "PROCEDURE:sp_generar_movimientos_nota_debito": [
+    "cb5f4432c39e4f01b926def28005fe25578d1c24d4426ebe85e912114c7621d0",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "TRIGGER:documentos_BEFORE_INSERT": [
+    "668cee8d9ba70d652f96f6f22dcb53bbbb8f773920e9aa892c445a4ed1975b7a",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "BEFORE/INSERT/1"
+  ],
+  "PROCEDURE:reconstruir_cuotas_compra_credito": [
+    "3f10144b61c30ba01237b67408663234e2ec4e3e0dce111c699ce2338d6b0c9a",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "TABLE:documentos_compra_ediciones": [
+    "696421f3cc2b0ff7d0a6956947004c5d9aee46987573dd933d770f0efaccf4d3",
+    "",
+    "",
+    "",
+    "utf8mb4_unicode_ci",
+    "InnoDB"
+  ],
+  "TRIGGER:mst_mov_credito_abonos_after_insert_registro": [
+    "913c0e0233015ca51ce72e1df952e7261f48a637f6e47fd4f772eae3f3de7d7f",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "AFTER/INSERT/1"
+  ],
+  "TRIGGER:mst_mov_credito_abonos_before_insert_registro": [
+    "f1f55c3558ca2c1732b60532fb995f863fac1968b8d4ed8fd1af87c98254e0e0",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "BEFORE/INSERT/1"
+  ],
+  "TRIGGER:mst_mov_credito_before_insert_estado": [
+    "ea9dfcbc66ddfe6330261194d02629540286c3e02c4a73face57824b3a427a91",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "BEFORE/INSERT/1"
+  ]
+}
