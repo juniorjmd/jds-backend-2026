@@ -9,6 +9,7 @@ use App\Modules\Auth\Repositories\AuthRepository;
 final class AuthContext
 {
     private ?array $authenticatedContext = null;
+    private ?AuthRepository $warehouseRepository = null;
 
     public function __construct(
         private AuthRepository $repository
@@ -49,7 +50,12 @@ final class AuthContext
                 );
             }
 
-            return $this->authenticatedContext;
+            if ($this->warehouseRepository === null) {
+                return $this->authenticatedContext;
+            }
+            // Operations with a dedicated connection must recheck the session
+            // before accessing a receipt or sending the operator to the trigger.
+            $this->authenticatedContext = null;
         }
 
         $session = $this->repository->findSessionByToken($token);
@@ -168,14 +174,21 @@ final class AuthContext
         ];
     }
 
+    public function withWarehouseRepository(AuthRepository $repository): self
+    {
+        $context = clone $this;
+        $context->warehouseRepository = $repository;
+        return $context;
+    }
+
     public function getUserWarehouseScopes(int $userId, bool $lock = false): array
     {
-        return $this->repository->getUserWarehouseScopes($userId, $lock);
+        return ($this->warehouseRepository ?? $this->repository)->getUserWarehouseScopes($userId, $lock);
     }
 
     public function getUserSalesWarehouseScopes(int $userId, bool $lock = false): array
     {
-        return $this->repository->getUserSalesWarehouseScopes($userId, $lock);
+        return ($this->warehouseRepository ?? $this->repository)->getUserSalesWarehouseScopes($userId, $lock);
     }
 
     private function hasResourcePermission(array $permissionRows, string $resource): bool

@@ -58,7 +58,7 @@ $pdo->rollBack();
 $payment = static fn (int $amount): array => [['idMedioDePago' => 1, 'valorPagado' => $amount]];
 $stateQuery = static fn (): array => $pdo->query(
     "SELECT d.campo_info_3, p.valorPagado, c.abonoInicial, c.totalAbonos, c.totalActual,
-            q.id, q.totalPagado, (SELECT COUNT(*) FROM documentos_compra_ediciones) AS receipts
+            q.id, q.totalPagado, (SELECT COUNT(*) FROM documentos_compra_ediciones WHERE response_json IS NOT NULL) AS receipts
      FROM documentos d JOIN documentos_pagos p ON p.idDocumento = d.orden
      JOIN mst_mov_credito c ON c.idFacturaVenta = d.orden
      JOIN mst_mov_credito_cuotas q ON q.id_cartera = c.id

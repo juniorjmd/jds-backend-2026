@@ -102,7 +102,7 @@ $winner = array_key_first(array_filter($outcomes, static fn (array $result): boo
 $receipt = $outcomes[$winner]['receipt'];
 expect((int) $pdo->query('SELECT COUNT(*) FROM documentos')->fetchColumn() === $beforeDocumentCount + 1
     && (int) $pdo->query('SELECT COUNT(*) FROM mst_per_empleados WHERE idPersona=1')->fetchColumn() === 1
-    && (int) $pdo->query('SELECT COUNT(*) FROM documentos_compra_ediciones')->fetchColumn() === 1
+    && (int) $pdo->query('SELECT COUNT(*) FROM documentos_compra_ediciones WHERE response_json IS NOT NULL')->fetchColumn() === 1
     && (int) $pdo->query("SELECT cant_actual FROM inv_mst_producto_existencias WHERE id_producto='FIX' AND id_bodega=6")->fetchColumn() === 4,
     'Concurrent writer left extra vendor, inventory, document or receipt effects');
 assertWallet($pdo, $credit, 0, 10, 90);

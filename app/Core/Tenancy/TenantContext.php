@@ -9,7 +9,8 @@ final class TenantContext
 {
     public function __construct(
         private TenantConfig $tenant,
-        private PDO $connection
+        private PDO $connection,
+        private bool $purchaseRuntime = false
     ) {}
 
     public function tenant(): TenantConfig
@@ -25,5 +26,10 @@ final class TenantContext
     public function connection(): PDO
     {
         return $this->connection;
+    }
+
+    public function usesPurchaseRuntime(): bool
+    {
+        return $this->purchaseRuntime;
     }
 }

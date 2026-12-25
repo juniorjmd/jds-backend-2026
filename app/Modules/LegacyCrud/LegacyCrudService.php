@@ -116,7 +116,15 @@ final class LegacyCrudService
             throw new RuntimeException('Debe enviar _procedure');
         }
 
-        $procedureName = strtolower(trim($procedure));
+        $procedureName = $this->unqualifiedName($procedure);
+        if (in_array($procedureName, [
+            'sp_login',
+            'sp_registrar_compra_bloqueada',
+            'sp_aplicar_compra_idempotente',
+            'sp_generar_movimientos_cuenta_inventario_compra',
+        ], true)) {
+            throw new RuntimeException('El procedimiento requiere su flujo autorizado', 403);
+        }
         $blockedStockProcedures = [
             'sp_trasladar_producto',
             'sp_devolver_producto',
@@ -274,9 +282,11 @@ final class LegacyCrudService
     {
         $this->requireUser();
         $this->assertStockTableNotDirectlyWritable($this->table());
+        $source = (string) $this->request->input('_tablaSelect', '');
+        $this->assertProtectedTable($source);
         $result = $this->repository->insertSelect(
             table: $this->table(),
-            tableSelect: (string) $this->request->input('_tablaSelect', ''),
+            tableSelect: $source,
             data: $this->normalizeInsertSelectData($this->request->input('_arraydatos', [])),
             deleteBefore: $this->normalizeDeleteBefore($this->request->input('_deleteBefore', [])),
             where: $this->normalizeWhere($this->request->input('_where', []))
@@ -463,6 +473,7 @@ final class LegacyCrudService
 
     private function assertStockTableNotDirectlyWritable(string $table): void
     {
+        $this->assertProtectedTable($table);
         if (in_array(strtolower(trim($table)), [
             'inv_mst_producto_existencias',
             'vw_inv_mst_producto_existencias',
@@ -473,12 +484,28 @@ final class LegacyCrudService
 
     private function assertStockTableNotDirectlyReadable(string $table): void
     {
+        $this->assertProtectedTable($table);
         if (in_array(strtolower(trim($table)), [
             'inv_mst_producto_existencias',
             'vw_inv_mst_producto_existencias',
         ], true)) {
             throw new RuntimeException('Consulte existencias mediante una operacion de inventario autorizada');
         }
+    }
+
+    private function assertProtectedTable(string $table): void
+    {
+        if (in_array($this->unqualifiedName($table), [
+            'session', 'vw_session', 'documentos_compra_aplicaciones', 'documentos_compra_ediciones',
+        ], true)) {
+            throw new RuntimeException('El objeto requiere su flujo autorizado', 403);
+        }
+    }
+
+    private function unqualifiedName(string $identifier): string
+    {
+        $parts = explode('.', strtolower(trim($identifier)));
+        return $parts[count($parts) - 1];
     }
 
     private function table(): string

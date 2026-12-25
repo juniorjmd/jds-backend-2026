@@ -13,13 +13,18 @@ $db = 'jds_credit_debit_offline';
 $pipe = '\\\\.\\pipe\\JdsOrq4CreditOffline';
 $mode = $argv[1] ?? '';
 $pdo = connectReplica(in_array($mode, ['seller', 'purchase-worker'], true) ? 'codex_credit_runtime' : 'root');
-function connectReplica(string $user): PDO
+function connectReplica(string $user, ?string $schema = null): PDO
 {
     global $pipe, $db;
-    return new PDO("mysql:host=.;unix_socket=$pipe;dbname=$db;charset=utf8mb4", $user, '', [
+    $schema ??= $db;
+    $connection = new PDO("mysql:host=.;unix_socket=$pipe;dbname=$schema;charset=utf8mb4", $user, '', [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     PDO::ATTR_EMULATE_PREPARES => false,
     ]);
+    if ($user === 'codex_credit_runtime') {
+        $connection->exec("SET @jds_purchase_session_token = 'fixture-purchase-operator'");
+    }
+    return $connection;
 }
 $identity = $pdo->query('SELECT DATABASE() db, @@skip_networking offline,@@datadir datadir')->fetch();
 if ($identity['db'] !== $db || (int) $identity['offline'] !== 1
@@ -68,10 +73,10 @@ function closePayment(PDO $pdo, int $id): void
         throw $error;
     }
 }
-function runtimeContext(PDO $pdo, string $db): TenantContext
+function runtimeContext(PDO $pdo, string $db, bool $purchaseRuntime = true): TenantContext
 {
     $tenant = new TenantConfig('qa-fixture', true, ['localhost'], ['http://localhost'], '.', 3306, $db, 'codex_credit_runtime', 'unused');
-    return new TenantContext($tenant, $pdo);
+    return new TenantContext($tenant, $pdo, purchaseRuntime: $purchaseRuntime);
 }
 function runtimeAuth(TenantContext $context): object
 {
@@ -104,7 +109,7 @@ function refundPayload(PDO $pdo, int $quantity, int $lineId = 501): array
         'pdrReturn' => [['id' => $lineId, 'cnt' => $quantity]], 'payReturn' => [], 'exedente' => 0,
     ];
 }
-function assertWallet(PDO $pdo, int $credit, int $paid, int $returned, int $balance): void
+function assertWallet(PDO $pdo, int $credit, float $paid, float $returned, float $balance): void
 {
     expect(array_map('floatval', array_values(wallet($pdo, $credit))) === [(float) $paid, (float) $returned, (float) $balance], 'Credit header did not reconcile');
     $quota = $pdo->query("SELECT SUM(totalPagado) pagado,SUM(totalActual) saldo,COUNT(*) cantidad FROM mst_mov_credito_cuotas WHERE id_cartera=$credit")->fetch();
@@ -172,7 +177,7 @@ if (($argv[1] ?? '') === 'delta') {
     exit;
 }
 
-if (in_array($mode, ['purchase-cycle', 'purchase-worker', 'purchase-contention'], true)) {
+if (in_array($mode, ['purchase-cycle', 'purchase-worker', 'purchase-contention', 'purchase-permissions'], true)) {
     require __DIR__ . '/PurchaseCreditApplicationCycle.php';
     exit;
 }
@@ -207,7 +212,7 @@ expect($service->createNotaDebitoDocument($payload,'fixture-refund') === $result
 assertWallet($pdo,$credit,20,10,70);
 $refund = (int) $result['documentId'];
 expect((int) $pdo->query("SELECT COUNT(*) FROM mst_mov_credito_abonos WHERE comprobante=$refund AND origen='devolucion' AND fecha_creacion IS NOT NULL")->fetchColumn() === 1, 'Refund was not registered exactly once');
-$counts = fn (): array => $pdo->query("SELECT (SELECT COUNT(*) FROM documentos) documentos,(SELECT COUNT(*) FROM cnt_operaciones) operaciones,(SELECT COUNT(*) FROM documentos_compra_ediciones) recibos,(SELECT cant_real_descontada FROM documentos_listado_productos WHERE id=501) cantidad")->fetch();
+$counts = fn (): array => $pdo->query("SELECT (SELECT COUNT(*) FROM documentos) documentos,(SELECT COUNT(*) FROM cnt_operaciones) operaciones,(SELECT COUNT(*) FROM documentos_compra_ediciones WHERE response_json IS NOT NULL) recibos,(SELECT cant_real_descontada FROM documentos_listado_productos WHERE id=501) cantidad")->fetch();
 $before = $counts();
 try {
     $service->createNotaDebitoDocument(refundPayload($pdo,8),'fixture-excess-refund');

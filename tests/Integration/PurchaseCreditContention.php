@@ -34,7 +34,7 @@ foreach ([701, 702] as $order) {
     expect($receipt['data']['documentoFinal']['resumen']['idempotente'] === true, 'Confirmed purchase receipt did not replay');
 }
 expect(snapshotPurchases($pdo) === $before, 'Concurrent replay changed committed stock, credit or ledger');
-expect((int) $pdo->query('SELECT COUNT(*) FROM documentos_compra_ediciones')->fetchColumn() === 2
+expect((int) $pdo->query('SELECT COUNT(*) FROM documentos_compra_ediciones WHERE response_json IS NOT NULL')->fetchColumn() === 2
     && (float) $pdo->query('SELECT cant_actual FROM inv_mst_producto_existencias WHERE id=1')->fetchColumn() === 54.0
     && (int) $pdo->query('SELECT SUM(valor_debito)=SUM(valor_credito) FROM cnt_transacciones')->fetchColumn() === 1,
     'Distinct purchases did not commit exactly once each');
@@ -82,7 +82,7 @@ $deadlocksAfter = $pdo->query("SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks'")->fet
 expect((int) $deadlocksAfter === (int) $deadlocksBefore + 1, 'A real InnoDB deadlock was not observed');
 assertPurchaseBooks($pdo, 711, 3.75, [[1, 2.25], [4, 1.50]]);
 assertPurchaseCredit($pdo, creditFor($pdo, 711), 3.75, 0.0, 25.25, 2);
-expect((int) $pdo->query('SELECT COUNT(*) FROM documentos_compra_ediciones')->fetchColumn() === 3
+expect((int) $pdo->query('SELECT COUNT(*) FROM documentos_compra_ediciones WHERE response_json IS NOT NULL')->fetchColumn() === 3
     && (float) $pdo->query('SELECT cant_actual FROM inv_mst_producto_existencias WHERE id=1')->fetchColumn() === 56.0
     && (int) $pdo->query('SELECT COUNT(DISTINCT idDocumentoFinal) FROM documentos WHERE orden IN (701,702,711)')->fetchColumn() === 3
     && (int) $pdo->query('SELECT SUM(valor_debito)=SUM(valor_credito) FROM cnt_transacciones')->fetchColumn() === 1,

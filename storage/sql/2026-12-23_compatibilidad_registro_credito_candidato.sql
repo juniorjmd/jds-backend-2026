@@ -158,6 +158,17 @@ BEGIN
     SET v_edicion = NOT v_alta AND NEW.campo_info_5 = 'Editada'
                     AND (getIdContadorByName('comprobante_compras') <=> NEW.tipoDocumentoFinal);
     IF v_alta OR v_edicion THEN
+        IF BINARY SUBSTRING_INDEX(USER(), '@', 1) <> BINARY {{USUARIO_RUNTIME_COMPRA}} THEN
+            SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30023, MESSAGE_TEXT = 'Identidad SQL de compra no autorizada';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM `session` s
+            JOIN usuarios u ON u.ID = s.usuario AND CAST(u.estado AS CHAR) IN ('A', CAST(getEstado('A') AS CHAR))
+            WHERE s.usuario = v_usuario AND s.estado = getEstado('A')
+              AND BINARY s.`key` = BINARY @jds_purchase_session_token
+        ) THEN
+            SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30023, MESSAGE_TEXT = 'Sesión de operador de compra no autorizada';
+        END IF;
         IF NOT (@jds_purchase_document <=> NEW.orden) THEN
             SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'Falta el contexto de aplicación de la compra';
         END IF;

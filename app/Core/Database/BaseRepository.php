@@ -12,6 +12,7 @@ use Throwable;
 abstract class BaseRepository
 {
     protected ?PDO $db = null;
+    protected bool $purchaseRuntime = false;
     private ?string $tenantId = null;
 
     public function __construct(?TenantContext $context = null)
@@ -19,6 +20,7 @@ abstract class BaseRepository
         if ($context !== null) {
             $this->db = $context->connection();
             $this->tenantId = $context->tenantId();
+            $this->purchaseRuntime = $context->usesPurchaseRuntime();
         }
     }
 

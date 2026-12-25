@@ -5,6 +5,7 @@ namespace App\Core\Routing;
 
 use App\Core\Http\Request;
 use App\Core\Http\Response;
+use App\Core\Database\ConnectionFactory;
 use App\Core\Tenancy\TenantContext;
 use App\Modules\Admin\AdminController;
 use App\Modules\Admin\Services\AdminService;
@@ -100,7 +101,7 @@ final class Router
                 );
             }
 
-            $controller = $this->createController($controllerClass, $request);
+            $controller = $this->createController($controllerClass, $request, $method);
 
             if (!method_exists($controller, $method)) {
                 Response::fail(
@@ -214,8 +215,8 @@ final class Router
             AdminController::class => $this->createAdminController($request),
             CarwashController::class => $this->createCarwashController($request),
             InventarioController::class => $this->createInventarioController($request),
-            DocumentosController::class => $this->createDocumentosController($request),
-            VentasController::class => $this->createVentasController($request),
+            DocumentosController::class => $this->createDocumentosController($request, $method),
+            VentasController::class => $this->createVentasController($request, $method),
             PersonasController::class => $this->createPersonasController($request),
             DatosInicialesController::class => $this->createDatosInicialesController($request),
             VehiculosController::class => $this->createVehiculosController($request),
@@ -252,15 +253,15 @@ final class Router
         return new InventarioController($request, $service);
     }
 
-    private function createController(string $controllerClass, Request $request): object
+    private function createController(string $controllerClass, Request $request, string $method = ''): object
     {
         return match ($controllerClass) {
             AuthController::class => $this->createAuthController(),
             AdminController::class => $this->createAdminController($request),
             CarwashController::class => $this->createCarwashController($request),
             InventarioController::class => $this->createInventarioController($request),
-            DocumentosController::class => $this->createDocumentosController($request),
-            VentasController::class => $this->createVentasController($request),
+            DocumentosController::class => $this->createDocumentosController($request, $method),
+            VentasController::class => $this->createVentasController($request, $method),
             PersonasController::class => $this->createPersonasController($request),
             DatosInicialesController::class => $this->createDatosInicialesController($request),
             VehiculosController::class => $this->createVehiculosController($request),
@@ -268,26 +269,43 @@ final class Router
         };
     }
 
-    private function createDocumentosController(Request $request): DocumentosController
+    private function createDocumentosController(Request $request, string $method): DocumentosController
     {
-        $service = new DocumentosService(
-            $request,
-            $this->authContext,
-            new DocumentosRepository($this->tenantContext)
-        );
+        $method = strtolower($method);
+        $purchase = $method === 'createnotadebitodocument';
+        if ($method === 'closeinvoicedocument' && $this->tenantContext->tenant()->purchaseUsername() !== null) {
+            $documentOrder = (int) $request->input('_documento', 0);
+            $purchase = (new DocumentosRepository($this->tenantContext))->isPurchaseDraftDocument($documentOrder);
+        }
+        [$context, $auth] = $this->purchaseContext($purchase, $request);
+        $service = new DocumentosService($request, $auth, new DocumentosRepository($context));
 
         return new DocumentosController($request, $service);
     }
 
-    private function createVentasController(Request $request): VentasController
+    private function createVentasController(Request $request, string $method): VentasController
     {
-        $service = new VentasService(
-            $request,
-            $this->authContext,
-            new VentasRepository($this->tenantContext)
-        );
+        [$context, $auth] = $this->purchaseContext(in_array(strtolower($method), [
+            'assignpurchasecreditpayments', 'updatepurchasecreditpayments',
+        ], true), $request);
+        $service = new VentasService($request, $auth, new VentasRepository($context));
 
         return new VentasController($request, $service);
+    }
+
+    private function purchaseContext(bool $purchase, Request $request): array
+    {
+        $tenant = $this->tenantContext->tenant();
+        if (!$purchase || $tenant->purchaseUsername() === null) {
+            return [$this->tenantContext, $this->authContext];
+        }
+        $identity = $this->authContext->authenticateSession($request);
+        if (($identity['success'] ?? false) !== true || empty($identity['token'])) {
+            throw new \RuntimeException('Falta una sesión vigente para compras', 401);
+        }
+        $context = (new ConnectionFactory())->connect($tenant, purchase: true);
+        $context->connection()->prepare('SET @jds_purchase_session_token = ?')->execute([$identity['token']]);
+        return [$context, $this->authContext->withWarehouseRepository(new AuthRepository($context))];
     }
 
     private function createPersonasController(Request $request): PersonasController

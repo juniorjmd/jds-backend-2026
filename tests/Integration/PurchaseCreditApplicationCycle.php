@@ -136,6 +136,24 @@ function assertPurchaseCredit(PDO $admin, int $credit, float $initial, float $pa
         && (float) $quotas['saldo'] === $balance, 'Rebuilt purchase quotas differ');
 }
 
+function seedLegacyPurchase(PDO $admin, PDO $runtime, int $order): void
+{
+    seedPurchase($admin, $order, 5);
+    $admin->exec("INSERT INTO documentos_pagos (idDocumento,idMedioDePago,valorPagado,valorTotalAPagar)
+        VALUES ($order,1,3,3)");
+    $admin->beginTransaction();
+    $admin->query("CALL sp_generar_movimientos_cuenta_inventario_compra($order)")->closeCursor();
+    $admin->commit();
+    $admin->exec("INSERT INTO documentos (tipoDocumentoFinal,establecimiento,caja,fecha,hora,usuario,cliente,valorParcial,
+        descuento,valorTotal,campo_info_3,campo_auxiliar_2,campo_auxiliar_3)
+        SELECT 2,1,1,fecha,hora,2,1,29,3,26,idDocumentoFinal,2,30 FROM documentos WHERE orden=$order");
+    $movement = creditFor($admin, $order);
+    $admin->beginTransaction();
+    $admin->query("CALL reconstruir_cuotas_compra_credito($movement)")->closeCursor();
+    $admin->commit();
+    closePayment($runtime, paymentDraft($runtime, $movement, 5, 1, $order));
+}
+
 if ($mode === 'purchase-worker') {
     $service = cycleService($pdo, $db);
     $result = match ($argv[2]) {
@@ -149,6 +167,11 @@ if ($mode === 'purchase-worker') {
 
 if ($mode === 'purchase-contention') {
     require __DIR__ . '/PurchaseCreditContention.php';
+    return;
+}
+
+if ($mode === 'purchase-permissions') {
+    require __DIR__ . '/PurchaseCreditPermissions.php';
     return;
 }
 
@@ -184,21 +207,7 @@ echo "Fresh purchase: concurrent replay, one inventory receipt, balanced VAT and
 
 // Build a previously booked but unregistered legacy purchase through the real accounting writer.
 foreach ([801, 901] as $order) {
-    seedPurchase($pdo, $order, 5);
-    $pdo->exec("INSERT INTO documentos_pagos (idDocumento,idMedioDePago,valorPagado,valorTotalAPagar)
-        VALUES ($order,1,3,3)");
-    $pdo->beginTransaction();
-    $pdo->query("CALL sp_generar_movimientos_cuenta_inventario_compra($order)")->closeCursor();
-    $pdo->commit();
-    $pdo->exec("INSERT INTO documentos (tipoDocumentoFinal,establecimiento,caja,fecha,hora,usuario,cliente,valorParcial,
-        descuento,valorTotal,campo_info_3,campo_auxiliar_2,campo_auxiliar_3)
-        SELECT 2,1,1,fecha,hora,2,1,29,3,26,idDocumentoFinal,2,30 FROM documentos WHERE orden=$order");
-    $movement = creditFor($pdo, $order);
-    $pdo->beginTransaction();
-    $pdo->query("CALL reconstruir_cuotas_compra_credito($movement)")->closeCursor();
-    $pdo->commit();
-    $previousPayment = paymentDraft($runtime, $movement, 5, 1, $order);
-    closePayment($runtime, $previousPayment);
+    seedLegacyPurchase($pdo, $runtime, $order);
 }
 
 $stockBefore = $pdo->query("SELECT cant_actual,compras FROM inv_mst_producto_existencias WHERE id=1")->fetch();

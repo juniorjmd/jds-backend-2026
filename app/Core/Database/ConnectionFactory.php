@@ -10,10 +10,13 @@ use PDOException;
 
 final class ConnectionFactory
 {
-    public function connect(TenantConfig $tenant): TenantContext
+    public function connect(TenantConfig $tenant, bool $purchase = false): TenantContext
     {
         if (!$tenant->isActive()) {
             throw new TenantConnectionException('Inactive tenant cannot open a database connection');
+        }
+        if ($purchase && $tenant->purchaseUsername() === null) {
+            throw new TenantConnectionException('Missing purchase database identity');
         }
 
         $dsn = sprintf(
@@ -46,18 +49,22 @@ final class ConnectionFactory
         try {
             $connection = new PDO(
                 $dsn,
-                $tenant->databaseUsername(),
-                $tenant->databasePassword(),
+                $purchase ? $tenant->purchaseUsername() : $tenant->databaseUsername(),
+                $purchase ? $tenant->purchasePassword() : $tenant->databasePassword(),
                 $options
             );
 
             if ($connection->query('SELECT DATABASE()')->fetchColumn() !== $tenant->databaseName()) {
                 throw new TenantConnectionException('Tenant database identity verification failed');
             }
+            if ($purchase && $connection->query("SELECT SUBSTRING_INDEX(CURRENT_USER(), '@', 1)")->fetchColumn()
+                !== $tenant->purchaseUsername()) {
+                throw new TenantConnectionException('Purchase database identity verification failed');
+            }
         } catch (PDOException $exception) {
             throw new TenantConnectionException('No fue posible conectar la base de datos de la empresa', 0, $exception);
         }
 
-        return new TenantContext($tenant, $connection);
+        return new TenantContext($tenant, $connection, purchaseRuntime: $purchase);
     }
 }

@@ -26,7 +26,9 @@ return [
         $get('TENANT_UX_DB_CHARSET') ?: 'utf8mb4',
         $timeout('TENANT_UX_DB_TIMEOUT'),
         $get('TENANT_UX_DB_SSL_MODE') ?: 'disabled',
-        $get('TENANT_UX_DB_SSL_CA') ?: null
+        $get('TENANT_UX_DB_SSL_CA') ?: null,
+        $get('TENANT_UX_PURCHASE_DB_USERNAME') ?: null,
+        $get('TENANT_UX_PURCHASE_DB_PASSWORD') ?: null
     ),
     'empresa-funcional' => new TenantConfig(
         'empresa-funcional',

@@ -8,7 +8,7 @@
     "DEFINER"
   ],
   "TRIGGER:documentos_AFTER_UPDATE": [
-    "75f9a29a87eedcb854ca212b912024baf6b9aaa4d75dd1642f99587e8879a6c0",
+    "23c8ea3b2c101bbe8261f92753c7ceb9f23121e6c2e65c9bfe650bc61e7494af",
     "codex_credit_definer@localhost",
     "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
     "utf8mb4",
@@ -112,7 +112,7 @@
     "DEFINER"
   ],
   "TABLE:documentos_compra_ediciones": [
-    "696421f3cc2b0ff7d0a6956947004c5d9aee46987573dd933d770f0efaccf4d3",
+    "21f6de9a061e61a3d2db8f3f71ad61ad5e78cd16235a7924e480d6d44171b320",
     "",
     "",
     "",

@@ -20,7 +20,9 @@ final class TenantConfig
         private string $charset = 'utf8mb4',
         private int $timeout = 10,
         private string $sslMode = 'disabled',
-        private ?string $sslCa = null
+        private ?string $sslCa = null,
+        private ?string $purchaseUsername = null,
+        private ?string $purchasePassword = null
     ) {
         if (preg_match('/^[a-z0-9][a-z0-9-]{0,62}$/', $this->id) !== 1) {
             throw new InvalidArgumentException('Invalid tenant identifier');
@@ -58,6 +60,11 @@ final class TenantConfig
             || !in_array($this->sslMode, ['disabled', 'preferred', 'required'], true)
             || ($this->sslMode === 'required' && ($this->sslCa === null || $this->sslCa === ''))) {
             throw new InvalidArgumentException('Invalid tenant database configuration');
+        }
+        if (($this->purchaseUsername === null) !== ($this->purchasePassword === null)
+            || ($this->purchaseUsername !== null && ($this->purchaseUsername === ''
+                || $this->purchaseUsername === $this->databaseUsername || $this->purchasePassword === ''))) {
+            throw new InvalidArgumentException('Invalid purchase database identity');
         }
     }
 
@@ -122,6 +129,16 @@ final class TenantConfig
     public function databasePassword(): string
     {
         return $this->databasePassword;
+    }
+
+    public function purchaseUsername(): ?string
+    {
+        return $this->purchaseUsername;
+    }
+
+    public function purchasePassword(): ?string
+    {
+        return $this->purchasePassword;
     }
 
     public function charset(): string
