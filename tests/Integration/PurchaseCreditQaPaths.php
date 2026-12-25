@@ -11,7 +11,8 @@ use App\Modules\Ventas\Repositories\VentasRepository;
 use App\Modules\Ventas\Services\VentasService;
 $db = 'jds_credit_debit_offline';
 $pipe = '\\\\.\\pipe\\JdsOrq4CreditOffline';
-$pdo = connectReplica(($argv[1] ?? '') === 'seller' ? 'codex_credit_runtime' : 'root');
+$mode = $argv[1] ?? '';
+$pdo = connectReplica(in_array($mode, ['seller', 'purchase-worker'], true) ? 'codex_credit_runtime' : 'root');
 function connectReplica(string $user): PDO
 {
     global $pipe, $db;
@@ -43,12 +44,12 @@ function expect(bool $condition, string $message): void
         throw new RuntimeException($message);
     }
 }
-function paymentDraft(PDO $pdo, int $credit, int $amount, int $user = 1): int
+function paymentDraft(PDO $pdo, int $credit, int $amount, int $user = 1, int $invoice = 501): int
 {
     $pdo->beginTransaction();
     $id = callId($pdo, "CALL crearNuevoDocumentoAbonoCxP($user,1,1)");
     $pdo->exec("INSERT INTO documentos_listado_productos (orden,tipoDocumento,idDocumento,idProducto,nombreProducto,presioVenta,presioSinIVa,IVA,cantidadVendida,valorTotal,usuario,hora,cant_real_descontada,id_externo_auxiliar,idDocBase,estado_linea_venta)
-        VALUES ($id,4,$id,'FIX','Fixture',$amount,$amount,0,1,$amount,$user,CURTIME(),1,$credit,501,'C')");
+        VALUES ($id,4,$id,'FIX','Fixture',$amount,$amount,0,1,$amount,$user,CURTIME(),1,$credit,$invoice,'C')");
     $pdo->exec("INSERT INTO documentos_pagos (idDocumento,idMedioDePago,valorPagado,valorTotalAPagar,referencia)
         VALUES ($id,1,$amount,$amount,'Fixture transferencia')");
     $pdo->commit();
@@ -168,6 +169,11 @@ if (($argv[1] ?? '') === 'seller') {
 
 if (($argv[1] ?? '') === 'delta') {
     require __DIR__ . '/PurchaseCreditJournalDelta.php';
+    exit;
+}
+
+if (in_array($mode, ['purchase-cycle', 'purchase-worker'], true)) {
+    require __DIR__ . '/PurchaseCreditApplicationCycle.php';
     exit;
 }
 

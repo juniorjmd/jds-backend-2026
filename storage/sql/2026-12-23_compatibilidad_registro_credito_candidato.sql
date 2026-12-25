@@ -62,6 +62,15 @@ BEGIN NOT ATOMIC
     ) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El trigger inicial de documentos difiere del respaldo SEG-005';
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = 'documentos_BEFORE_UPDATE'
+          AND DEFINER = {{IDENTIDAD_QA}} AND SHA2(ACTION_STATEMENT, 256) = '{{HUELLA_9}}'
+          AND ACTION_ORDER = 1 AND SQL_MODE = 'NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION'
+          AND CHARACTER_SET_CLIENT = 'utf8mb4' AND COLLATION_CONNECTION = 'utf8mb4_general_ci'
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El trigger previo a la actualización difiere del respaldo de compras';
+    END IF;
 END//
 DELIMITER ;
 SET @codex_mode = @@SESSION.sql_mode, @codex_charset = @@SESSION.character_set_client,
@@ -71,20 +80,23 @@ SET SESSION sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CRE
 DELIMITER //
 CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} TRIGGER documentos_AFTER_UPDATE AFTER UPDATE ON documentos FOR EACH ROW
 BEGIN
-    DECLARE countPersona INT;
     DECLARE v_request_id VARCHAR(128);
     DECLARE v_hash CHAR(64);
     DECLARE v_revision INT;
+    DECLARE v_usuario INT;
     DECLARE v_result INT;
     DECLARE v_message VARCHAR(255);
-    DECLARE v_applied_count INT DEFAULT 0;
+    DECLARE v_alta BOOLEAN DEFAULT FALSE;
+    DECLARE v_edicion BOOLEAN DEFAULT FALSE;
 
-    SET v_request_id = COALESCE(@jds_purchase_request_id, '');
-    SET v_hash = COALESCE(@jds_purchase_content_hash, '');
+    SET v_request_id = NULLIF(TRIM(@jds_purchase_request_id), '');
+    SET v_hash = LOWER(TRIM(@jds_purchase_content_hash));
     SET v_revision = COALESCE(@jds_purchase_revision, 1);
+    SET v_usuario = @jds_purchase_user;
 
     IF new.tipoDocumentoFinal != old.tipoDocumentoFinal THEN
         IF NOT (getIdContadorByName('Pagos_cuenta_por_pagar') <=> new.tipoDocumentoFinal)
+           AND NOT (getIdContadorByName('comprobante_compras') <=> new.tipoDocumentoFinal)
            AND NOT (getIdContadorByName('comprobante_nota_debito') <=> new.tipoDocumentoFinal) THEN
             SET SQL_SAFE_UPDATES = 0;
             UPDATE documentos_pagos
@@ -140,79 +152,27 @@ BEGIN
             CALL sp_generar_movimientos_nota_debito(new.orden);
         END IF;
 
-        IF getIdContadorByName('comprobante_compras') = new.tipoDocumentoFinal THEN
-            CALL sp_aplicar_compra_idempotente(
-                new.orden,
-                NULLIF(v_request_id, ''),
-                NULLIF(v_hash, ''),
-                new.usuario,
-                v_revision,
-                v_result,
-                v_message
-            );
-
-            IF v_result <> 100 THEN
-                SIGNAL SQLSTATE '45000'
-                    SET MESSAGE_TEXT = v_message;
-            END IF;
-
-            SELECT COUNT(0) INTO countPersona
-            FROM mst_per_proveedores
-            WHERE idPersona = old.cliente;
-            IF countPersona = 0 THEN
-                INSERT INTO mst_per_proveedores (idPersona, usuario_creacion)
-                VALUES (old.cliente, old.usuario);
-            END IF;
-        END IF;
+        SET v_alta = (getIdContadorByName('comprobante_compras') <=> NEW.tipoDocumentoFinal);
     END IF;
 
-    IF new.campo_info_5 = 'Editada' THEN
-        IF getIdContadorByName('comprobante_compras') = new.tipoDocumentoFinal THEN
-            SELECT COUNT(0) INTO v_applied_count
-            FROM documentos_compra_aplicaciones
-            WHERE id_documento = new.orden
-              AND estado = 'APLICADA';
-
-            IF v_applied_count > 0 THEN
-                SIGNAL SQLSTATE '45000'
-                    SET MESSAGE_TEXT = 'Edicion de compra aplicada bloqueada; se requiere reversión y reaplicación autorizada';
-            END IF;
-
-            CREATE TEMPORARY TABLE tmp_ids (id INT);
-            INSERT INTO tmp_ids (id)
-            SELECT id
-            FROM cnt_operaciones
-            WHERE idDocumento = new.orden;
-            DELETE FROM cnt_transacciones
-            WHERE cod_comprobante IN (SELECT id FROM tmp_ids);
-            DROP TEMPORARY TABLE IF EXISTS tmp_ids;
-
-            DELETE FROM cnt_operaciones
-            WHERE idDocumento = new.orden;
-
-            CALL sp_aplicar_compra_idempotente(
-                new.orden,
-                NULLIF(v_request_id, ''),
-                NULLIF(v_hash, ''),
-                new.usuario,
-                v_revision,
-                v_result,
-                v_message
-            );
-
-            IF v_result <> 100 THEN
-                SIGNAL SQLSTATE '45000'
-                    SET MESSAGE_TEXT = v_message;
-            END IF;
-
-            SELECT COUNT(0) INTO countPersona
-            FROM mst_per_proveedores
-            WHERE idPersona = old.cliente;
-            IF countPersona = 0 THEN
-                INSERT INTO mst_per_proveedores (idPersona, usuario_creacion)
-                VALUES (old.cliente, old.usuario);
-            END IF;
+    SET v_edicion = NOT v_alta AND NEW.campo_info_5 = 'Editada'
+                    AND (getIdContadorByName('comprobante_compras') <=> NEW.tipoDocumentoFinal);
+    IF v_alta OR v_edicion THEN
+        IF NOT (@jds_purchase_document <=> NEW.orden) THEN
+            SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = 'Falta el contexto de aplicación de la compra';
         END IF;
+        CALL sp_registrar_compra_bloqueada(NEW.orden, v_request_id, v_hash, v_usuario, v_revision,
+                                          v_edicion, OLD.fecha, v_result, v_message);
+        IF v_result <> 100 THEN
+            IF v_result = 409 THEN
+                SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30024, MESSAGE_TEXT = v_message;
+            END IF;
+            SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 30021, MESSAGE_TEXT = v_message;
+        END IF;
+
+        INSERT INTO mst_per_proveedores (idPersona, usuario_creacion)
+        VALUES (NEW.cliente, v_usuario)
+        ON DUPLICATE KEY UPDATE idPersona = VALUES(idPersona);
     END IF;
 END//
 DELIMITER ;
@@ -435,7 +395,7 @@ DELIMITER ;
 
 SET SESSION sql_mode=''; SET NAMES utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;
 DELIMITER //
-CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER={{DEFINER_OBJETOS_QA}} SQL SECURITY DEFINER VIEW `vw_documentos_pagos` AS select `documentos_pagos`.`id` AS `id`,`documentos_pagos`.`idDocumento` AS `idDocumento`,`documentos_pagos`.`idMedioDePago` AS `idMedioDePago`,`documentos_pagos`.`valorPagado` AS `valorPagado`,`documentos_pagos`.`valorTotalAPagar` AS `valorTotalAPagar`,`documentos_pagos`.`valorRecibido` AS `valorRecibido`,`documentos_pagos`.`vueltos` AS `vueltos`,`documentos_pagos`.`referencia` AS `referencia`,CASE WHEN pago_cxp.orden IS NOT NULL THEN pago_cxp.idDocumentoFinal ELSE documentos_pagos.refDoc END AS refDoc,`vw_medios`.`nombre` AS `nombreMedioDePago`,`vw_medios`.`descripcion` AS `descripcionMedioDePago`,`vw_medios`.`cuentaContable` AS `cuentaContable`,`vw_medios`.`nombreCuentaContable` AS `nombreCuentaContable` from (`documentos_pagos` left join `vw_medios` on(`documentos_pagos`.`idMedioDePago` = `vw_medios`.`id`)) LEFT JOIN documentos AS pago_cxp ON pago_cxp.orden = documentos_pagos.idDocumento AND pago_cxp.tipoDocumentoFinal = getIdContadorByName('Pagos_cuenta_por_pagar')
+CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER={{DEFINER_OBJETOS_QA}} SQL SECURITY DEFINER VIEW `vw_documentos_pagos` AS select `documentos_pagos`.`id` AS `id`,`documentos_pagos`.`idDocumento` AS `idDocumento`,`documentos_pagos`.`idMedioDePago` AS `idMedioDePago`,`documentos_pagos`.`valorPagado` AS `valorPagado`,`documentos_pagos`.`valorTotalAPagar` AS `valorTotalAPagar`,`documentos_pagos`.`valorRecibido` AS `valorRecibido`,`documentos_pagos`.`vueltos` AS `vueltos`,`documentos_pagos`.`referencia` AS `referencia`,CASE WHEN pago_cxp.orden IS NOT NULL THEN pago_cxp.idDocumentoFinal ELSE documentos_pagos.refDoc END AS refDoc,`vw_medios`.`nombre` AS `nombreMedioDePago`,`vw_medios`.`descripcion` AS `descripcionMedioDePago`,`vw_medios`.`cuentaContable` AS `cuentaContable`,`vw_medios`.`nombreCuentaContable` AS `nombreCuentaContable` from (`documentos_pagos` left join `vw_medios` on(`documentos_pagos`.`idMedioDePago` = `vw_medios`.`id`)) LEFT JOIN documentos AS pago_cxp ON pago_cxp.orden = documentos_pagos.idDocumento AND pago_cxp.tipoDocumentoFinal IN (getIdContadorByName('Pagos_cuenta_por_pagar'), getIdContadorByName('comprobante_compras'))
 UNION ALL
 SELECT -abono.id, cartera.idFacturaVenta, -1, abono.totalAbonos, 0, 0, 0,
        CONCAT('Abono # ', comprobante.idDocumentoFinal), comprobante.idDocumentoFinal,
@@ -608,6 +568,344 @@ set new.id_cliente = new.cliente ;
 
         SET new.idConsecutivo = idCont;
         SET new.idDocumentoFinal = idFinalEstablecido;
+END//
+DELIMITER ;
+
+SET SESSION sql_mode='NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION'; SET NAMES utf8mb4 COLLATE utf8mb4_general_ci;
+DELIMITER //
+CREATE OR REPLACE DEFINER={{DEFINER_OBJETOS_QA}} TRIGGER `documentos_BEFORE_UPDATE` BEFORE UPDATE ON `documentos` FOR EACH ROW PRECEDES documentos_compra_guard_before_update BEGIN
+    DECLARE _id_cierre_activo INT;
+    DECLARE _id_cierre_p_activo INT;
+    DECLARE cont2 INT;
+    DECLARE _id_medio_pago_efectivo INT;
+    DECLARE _id_establecimiento INT;
+    DECLARE prefijo VARCHAR(45);
+    DECLARE idFinalEstablecido VARCHAR(45);
+    DECLARE idCont INT;
+    DECLARE _nom_tip_documento VARCHAR(45);
+    DECLARE numContadores INT;
+    DECLARE auxIdTipDoc INT;
+    declare _salidaDeEfectivo decimal(16,2);
+    declare UVT decimal(16,2);
+    declare BASERET decimal(16,2);
+    declare PORCRETCOMPRA decimal(16,2);
+    declare PORCRETVENTA  decimal(16,2);
+    set _salidaDeEfectivo = 0;
+    set _id_establecimiento = old.establecimiento;
+
+    INSERT INTO log_debug_trigger (mensaje)
+VALUES (concat('Se activó el trigger BEFORE UPDATE en documentos. ' ,  new.tipoDocumentoFinal , old.tipoDocumentoFinal ));
+   IF new.tipoDocumentoFinal = old.tipoDocumentoFinal THEN
+    INSERT INTO log_debug_trigger (mensaje) VALUES ('es el mismo tipo de documento.');
+
+   select  ( getParametroNumerico('CANT_UVT_BASE_RETEFUENTE') * getParametroNumerico('VLR_UVT') )  INTO   BASERET ;
+
+
+
+
+
+        SET NEW.retefuente = 0 ;
+        SET NEW.porc_retefuente = 0;
+   IF getIdContadorByName('compra_activa') = new.tipoDocumentoFinal THEN
+	 IF  (select count(0) from vw_mst_per_clientes where id = NEW.cliente and  retefuenteCompras =  true) > 0  AND
+         BASERET <= NEW.valorTotal then
+		select getParametroNumerico('VLR_RETEFUENTE_COMPRA') INTO PORCRETCOMPRA;
+        IF PORCRETCOMPRA = 0 THEN
+          SET PORCRETCOMPRA = 2.5;
+        END IF;
+        SET NEW.retefuente = (NEW.valorParcial - NEW.descuento) * ( PORCRETCOMPRA / 100 );
+        SET NEW.porc_retefuente = PORCRETCOMPRA;
+      END IF;
+	else
+       IF getIdContadorByName('EnBlanco') = new.tipoDocumentoFinal    THEN
+           IF (select count(0) from vw_mst_per_clientes where id = NEW.cliente and  retefuentesVentas =  true) > 0  AND
+               BASERET <= NEW.valorTotal then
+				select getParametroNumerico('VLR_RETEFUENTE_VENTA') INTO PORCRETCOMPRA;
+				IF PORCRETCOMPRA = 0 THEN
+				  SET PORCRETCOMPRA = 2.5;
+				END IF;
+				SET NEW.retefuente = (NEW.valorParcial - NEW.descuento) * ( PORCRETCOMPRA / 100 );
+				SET NEW.porc_retefuente = PORCRETCOMPRA;
+			end if;
+        end if;
+
+	  if new.estadoFactura = 'E' and getIdContadorByName('comprobante_compras') = new.tipoDocumentoFinal THEN
+	      IF  (select count(0) from vw_mst_per_clientes where id = NEW.cliente and  retefuenteCompras =  true) > 0  AND  BASERET <= NEW.valorTotal then
+	    	select getParametroNumerico('VLR_RETEFUENTE_COMPRA') INTO PORCRETCOMPRA;
+            IF PORCRETCOMPRA = 0 THEN
+               SET PORCRETCOMPRA = 2.5;
+            END IF;
+            SET NEW.retefuente = (NEW.valorParcial - NEW.descuento) * ( PORCRETCOMPRA / 100 );
+            SET NEW.porc_retefuente = PORCRETCOMPRA;
+          END IF;
+         set new.estadoFactura = 'A';
+         set new.campo_info_5 = 'Editada';
+      end if;
+    END IF;
+
+
+        SET NEW.valorTotal =  NEW.valorParcial - NEW.descuento + NEW.valorIVA - NEW.retefuente ;
+   end if;
+
+
+IF new.tipoDocumentoFinal != old.tipoDocumentoFinal THEN
+ INSERT INTO log_debug_trigger (mensaje) VALUES (concat('no es el mismo tipo de documento.',new.tipoDocumentoFinal));
+ INSERT INTO auditoria_documentos (
+					id_documento, campo_modificado, valor_nuevo,  valor_anterior,usuario_modifico
+				)
+				VALUES (
+					OLD.orden, 'ingreso a edicion ', new.tipoDocumentoFinal , old.tipoDocumentoFinal, CURRENT_USER()
+				);
+    if new.campo_info_5 = 'NO_FACTURABLE' and new.campo_info_6 <> ''  then
+        set new.tipoDocumentoFinal = getIdContadorByName(new.campo_info_6);
+    end if;
+
+    set auxIdTipDoc = new.tipoDocumentoFinal ;
+
+
+	IF getIdContadorByName('venta_por_domicilio') = new.tipoDocumentoFinal  or
+       getIdContadorByName('cuentas_por_cobrar') = new.tipoDocumentoFinal  or
+       getIdContadorByName('libranza') = new.tipoDocumentoFinal    THEN
+            set auxIdTipDoc = getIdContadorByName('venta');
+	end if;
+    if   getIdContadorByName('remision_cuentas_por_cobrar') = new.tipoDocumentoFinal   then
+         set auxIdTipDoc = getIdContadorByName('remision');
+    end if;
+
+    IF auxIdTipDoc = getIdContadorByName('comprobante_compras') THEN
+        SELECT id INTO _id_establecimiento FROM establecimiento
+        WHERE id = NEW.establecimiento FOR UPDATE;
+        SET idCont = NULL;
+        SELECT id, contador + 1, codContador INTO idCont, cont2, prefijo
+        FROM contadores
+        WHERE estado = getEstado('A') AND establecimiento = NEW.establecimiento AND tipoContador = auxIdTipDoc
+        FOR UPDATE;
+        IF idCont IS NULL THEN
+            SET prefijo = CONCAT(getPrefijoContadorByName(auxIdTipDoc), NEW.establecimiento);
+            INSERT INTO contadores
+                (codContador, establecimiento, contador, contador_real_establecimiento, estado, tipoContador, usuario)
+            VALUES (prefijo, NEW.establecimiento, 1, 1, getEstado('A'), auxIdTipDoc, NEW.usuario);
+            SET idCont = LAST_INSERT_ID();
+            SET cont2 = 2;
+        END IF;
+    ELSE
+    SELECT COUNT(0) INTO numContadores
+        FROM contadores
+        WHERE estado = getEstado('A')
+          AND establecimiento = old.establecimiento
+          AND tipoContador = auxIdTipDoc;
+
+    IF numContadores > 0 THEN
+            IF getIdContadorByName('venta_por_domicilio') = new.tipoDocumentoFinal  or
+               getIdContadorByName('cuentas_por_cobrar') = new.tipoDocumentoFinal  or
+               getIdContadorByName('libranza') = new.tipoDocumentoFinal
+            THEN
+
+                SELECT id, contador, codContador INTO idCont, cont2, prefijo
+                FROM contadores
+                WHERE estado = getEstado('A')
+                  AND establecimiento = old.establecimiento
+                  AND tipoContador = getIdContadorByName('venta');
+            ELSE
+
+               if   getIdContadorByName('remision_cuentas_por_cobrar') = new.tipoDocumentoFinal   then
+					 SELECT id, contador, codContador INTO idCont, cont2, prefijo
+						FROM contadores
+						WHERE estado = getEstado('A')
+					  AND establecimiento = old.establecimiento
+					  AND tipoContador =   getIdContadorByName('remision');
+               else
+
+					SELECT id, contador , codContador INTO idCont, cont2, prefijo
+					FROM contadores
+					WHERE estado = getEstado('A')
+					  AND establecimiento = old.establecimiento
+					  AND tipoContador = new.tipoDocumentoFinal;
+              END IF;
+           END IF;
+        ELSE
+            INSERT INTO auditoria_documentos (
+					id_documento, campo_modificado, valor_anterior, valor_nuevo, usuario_modifico
+				)
+				VALUES (
+					OLD.orden, 'Creacion contador', CONCAT(getPrefijoContadorByName(new.tipoDocumentoFinal ), old.establecimiento), new.tipoDocumentoFinal, CURRENT_USER()
+				);
+            INSERT INTO contadores
+            (codContador, establecimiento, contador, contador_real_establecimiento, estado, tipoContador, usuario)
+            VALUES (
+                CONCAT(getPrefijoContadorByName(new.tipoDocumentoFinal ), old.establecimiento),
+                old.establecimiento,
+                1,
+                1,
+                getEstado('A'),
+                new.tipoDocumentoFinal,
+                new.usuario
+            );
+
+            SELECT id, contador , codContador INTO idCont, cont2, prefijo
+            FROM contadores
+            WHERE estado = getEstado('A')
+              AND establecimiento = old.establecimiento
+              AND tipoContador = new.tipoDocumentoFinal;
+        END IF;
+    END IF;
+
+        SET idFinalEstablecido = CONCAT(TRIM(prefijo), '-', cont2);
+
+        SET SQL_SAFE_UPDATES = 0;
+        UPDATE contadores
+        SET contador = contador + 1,
+            contador_real_establecimiento = contador_real_establecimiento + 1
+        WHERE id = idCont;
+        SET SQL_SAFE_UPDATES = 1;
+
+        SET new.idConsecutivo = idCont;
+        SET new.idDocumentoFinal = idFinalEstablecido;
+
+    if  new.caja > 0 then
+           SET _id_cierre_activo = getIdCierreDeCajaActivo(new.caja);
+		   SET new.id_cierre_caja = _id_cierre_activo;
+		   SET _id_cierre_p_activo = getIdCierreDeCajaParcialActivo(new.usuario);
+		   IF _id_cierre_p_activo = 0 THEN
+				INSERT INTO corte_de_caja_parcial
+				(usuario_apertura, fecha_apertura, base, sub_total_venta, total_iva, total_descuento, total_venta, efectivo, id_cierre_total)
+				VALUES (new.usuario, NOW(), 0, 0, 0, 0, 0, 0, _id_cierre_activo);
+				SET _id_cierre_p_activo = getIdCierreDeCajaParcialActivo(new.usuario);
+			END IF;
+		   SET new.id_cierre_caja_p = _id_cierre_p_activo;
+
+
+
+
+      IF getIdContadorByName('venta') = new.tipoDocumentoFinal OR
+           getIdContadorByName('venta_por_domicilio') = new.tipoDocumentoFinal
+        THEN
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja
+            SET sub_total_venta = (sub_total_venta + new.valorParcial),
+                total_iva = (total_iva + new.valorIVA),
+                total_descuento = (total_descuento + new.descuento),
+                ingresoEfectivo =  (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_activo;
+            SET SQL_SAFE_UPDATES = 1;
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja_parcial
+            SET sub_total_venta = (sub_total_venta + new.valorParcial),
+                total_iva = (total_iva + new.valorIVA),
+                total_descuento = (total_descuento + new.descuento) ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_p_activo;
+            SET SQL_SAFE_UPDATES = 1;
+        END IF;
+
+      IF getIdContadorByName('remision') = new.tipoDocumentoFinal     THEN
+            SET SQL_SAFE_UPDATES = 0;
+            set  new.valorParcial = new.valorParcial + new.valorIVA ;
+            set   new.valorIVA = 0 ;
+            UPDATE corte_de_caja
+            SET sub_total_venta = (sub_total_venta + new.valorParcial),
+                total_iva = (total_iva + new.valorIVA),
+                total_descuento = (total_descuento + new.descuento),
+                ingresoEfectivo =  (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_activo;
+            SET SQL_SAFE_UPDATES = 1;
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja_parcial
+            SET sub_total_venta = (sub_total_venta + new.valorParcial),
+                total_iva = (total_iva + new.valorIVA),
+                total_descuento = (total_descuento + new.descuento) ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_p_activo;
+            SET SQL_SAFE_UPDATES = 1;
+        END IF;
+
+      if   getIdContadorByName('remision_cuentas_por_cobrar') = new.tipoDocumentoFinal   then
+            set  new.valorParcial = new.valorParcial + new.valorIVA ;
+            set   new.valorIVA = 0 ;
+      END IF;
+
+      if   getIdContadorByName('cuentas_por_cobrar') = new.tipoDocumentoFinal  or
+           getIdContadorByName('libranza') = new.tipoDocumentoFinal or
+           getIdContadorByName('remision_cuentas_por_cobrar') = new.tipoDocumentoFinal  then
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja
+            SET sub_total_venta = (sub_total_venta + new.valorParcial),
+                total_iva = (total_iva + new.valorIVA),
+                total_descuento = (total_descuento + new.descuento),
+                creditos = (creditos + new.valorParcial - new.campo_auxiliar_1) ,
+                corte_de_caja.ingresoEfectivo = (corte_de_caja.ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_activo;
+            SET SQL_SAFE_UPDATES = 1;
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja_parcial
+            SET sub_total_venta = (sub_total_venta + new.valorParcial),
+                total_iva = (total_iva + new.valorIVA),
+                total_descuento = (total_descuento + new.descuento),
+                creditos =( creditos + new.valorParcial -  new.campo_auxiliar_1 ),
+                corte_de_caja_parcial.ingresoEfectivo = (corte_de_caja_parcial.ingresoEfectivo +  new.campo_auxiliar_1 )
+            WHERE id = _id_cierre_p_activo;
+            SET SQL_SAFE_UPDATES = 1;
+       end if;
+
+
+      if    getIdContadorByName('RecaudosLibranza') = new.tipoDocumentoFinal  or
+          getIdContadorByName('RecaudosCuentaXCobrar') = new.tipoDocumentoFinal    then
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja
+            SET  recaudos = (recaudos + new.valorParcial )  ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_activo;
+            SET SQL_SAFE_UPDATES = 1;
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja_parcial
+            SET recaudos = (recaudos + new.valorParcial) ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_p_activo;
+            SET SQL_SAFE_UPDATES = 1;
+       end if;
+      if    getIdContadorByName('Recaudos') = new.tipoDocumentoFinal   then
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja
+            SET  recaudos_externos = (recaudos_externos + new.valorParcial )  ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_activo;
+            SET SQL_SAFE_UPDATES = 1;
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja_parcial
+            SET recaudos_externos = (recaudos_externos + new.valorParcial) ,
+                ingresoEfectivo =( ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_p_activo;
+            SET SQL_SAFE_UPDATES = 1;
+       end if;
+	  if    getIdContadorByName('Pagos') = new.tipoDocumentoFinal      then
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja
+            SET  pagos = (pagos + new.valorParcial)  ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_activo;
+            SET SQL_SAFE_UPDATES = 1;
+
+            SET SQL_SAFE_UPDATES = 0;
+            UPDATE corte_de_caja_parcial
+            SET pagos = (pagos + new.valorParcial) ,
+                ingresoEfectivo = (ingresoEfectivo +  new.campo_auxiliar_1)
+            WHERE id = _id_cierre_p_activo;
+            SET SQL_SAFE_UPDATES = 1;
+       end if;
+
+	END IF;
+
+
+         set _salidaDeEfectivo = coalesce((select sum(valorPagado) from documentos_pagos
+         where idDocumento = old.orden and movimiento =   'O' ) ,0 );
+		 set new.campo_auxiliar_1 = new.campo_auxiliar_1 - _salidaDeEfectivo ;
+    END IF;
 END//
 DELIMITER ;
 

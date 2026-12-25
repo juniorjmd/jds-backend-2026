@@ -95,7 +95,9 @@ try {
        GRANT SELECT ON $db.documentos_compra_aplicaciones TO $runtime;
        GRANT SELECT, INSERT ON $db.mst_mov_credito_abonos TO $runtime;
        GRANT SELECT ON $db.mst_mov_credito TO $runtime;
-       GRANT SELECT, UPDATE ON $db.documentos TO $runtime;
+       GRANT UPDATE (valorInicial,edicionCompra,abonoInicial,idTercero,cuotas,plazos,fecha_inicio) ON $db.mst_mov_credito TO $runtime;
+       GRANT SELECT ON $db.mst_mov_credito_cuotas TO $runtime;
+       GRANT SELECT, INSERT, UPDATE ON $db.documentos TO $runtime;
        GRANT SELECT, INSERT ON $db.documentos_listado_productos TO $runtime;
        GRANT SELECT, INSERT, DELETE ON $db.documentos_pagos TO $runtime;
        GRANT EXECUTE ON FUNCTION $db.getIdContadorByName TO $runtime;
@@ -106,14 +108,17 @@ try {
       'TRIGGER:documentos_AFTER_UPDATE', 'PROCEDURE:sp_devolver_producto_nota_debito',
       'VIEW:vw_documentos_pagos', 'VIEW:vw_obj_documentos_pagos', 'PROCEDURE:crearNuevoDocumentoAbonoCxP',
       'TRIGGER:documentos_listado_productos_AFTER_INSERT', 'PROCEDURE:sp_generar_movimientos_nota_debito',
-      'TRIGGER:documentos_BEFORE_INSERT'
+      'TRIGGER:documentos_BEFORE_INSERT', 'TRIGGER:documentos_BEFORE_UPDATE'
   )
   $newTriggers = @(
       'mst_mov_credito_abonos_after_insert_registro',
       'mst_mov_credito_abonos_before_insert_registro',
       'mst_mov_credito_before_insert_estado'
   )
-  $replaced = @('PROCEDURE:distribuir_abono_en_cuotas_credito') + $names
+  $purchaseWriter = 'PROCEDURE:sp_generar_movimientos_cuenta_inventario_compra'
+  $purchaseApplication = 'PROCEDURE:sp_aplicar_compra_idempotente'
+  $internalPurchase = 'PROCEDURE:sp_registrar_compra_bloqueada'
+  $replaced = @('PROCEDURE:distribuir_abono_en_cuotas_credito') + $names + @($purchaseWriter, $purchaseApplication)
   function Query([string]$statement) {
       $rows = & "$dbbin/mariadb.exe" @client $db -e $statement
       if($LASTEXITCODE -ne 0){throw "Catalog query failed ($LASTEXITCODE)"}
@@ -136,11 +141,19 @@ try {
       return $fields
   }
   function BackupDefinition([string]$key) {
-      $kind = ($key -split ':',2)[0]
+      $kind,$name = $key -split ':',2
       $fields = ShowDefinition $key
       $definition = if($kind -eq 'TRIGGER'){$fields['SQL Original Statement']}else{$fields["Create $($kind.Substring(0,1))$($kind.Substring(1).ToLowerInvariant())"]}
       if(!$definition){throw "No SHOW CREATE for $key"}
       $restore = $definition -replace '^CREATE ', 'CREATE OR REPLACE '
+      if($kind -eq 'TRIGGER'){
+          $next = Query "SELECT nxt.TRIGGER_NAME FROM information_schema.TRIGGERS actual
+              JOIN information_schema.TRIGGERS nxt ON nxt.TRIGGER_SCHEMA=actual.TRIGGER_SCHEMA
+                AND nxt.EVENT_OBJECT_TABLE=actual.EVENT_OBJECT_TABLE AND nxt.EVENT_MANIPULATION=actual.EVENT_MANIPULATION
+                AND nxt.ACTION_TIMING=actual.ACTION_TIMING AND nxt.ACTION_ORDER=actual.ACTION_ORDER+1
+              WHERE actual.TRIGGER_SCHEMA=DATABASE() AND actual.TRIGGER_NAME='$name'"
+          if($next){$restore = $restore -replace '(?i)FOR EACH ROW', "FOR EACH ROW PRECEDES ``$next``"}
+      }
       $sqlMode = $fields['sql_mode'] ?? ''
       $charset = $fields['character_set_client']
       $collation = $fields['collation_connection']
@@ -208,18 +221,42 @@ FROM (
   $patch = BindTarget (Get-Content "$backend/storage/sql/2026-12-23_compatibilidad_registro_credito_candidato.sql" -Raw)
   $patch = $patch.Replace('{{IDENTIDAD_QA}}',$identity).Replace('{{DEFINER_OBJETOS_QA}}',$principal)
   for($i=0;$i -lt $names.Count;$i++){$patch=$patch.Replace("{{HUELLA_$($i+1)}}",(ObjectHash $names[$i]))}
+  $purchaseApply = BindTarget (Get-Content "$backend/storage/sql/2026-12-24_aplicacion_compra_candidato.sql" -Raw)
+  $purchaseApply = $purchaseApply.Replace('{{IDENTIDAD_QA}}',$identity).Replace('{{DEFINER_OBJETOS_QA}}',$principal)
+  $purchaseApply = $purchaseApply.Replace('{{HUELLA_APLICACION}}',(ObjectHash $purchaseApplication))
+  $purchaseApply = $purchaseApply.Replace('{{HUELLA_CONTABILIDAD_COMPRA}}',(ObjectHash $purchaseWriter))
   $journal = Get-Content "$backend/storage/sql/2026-12-18_compra_edicion_idempotencia_candidato.sql" -Raw
 
   $journalKey = 'TABLE:documentos_compra_ediciones'
-  $package = $replaced + @('PROCEDURE:reconstruir_cuotas_compra_credito', $journalKey) +
+  $package = $replaced + @('PROCEDURE:reconstruir_cuotas_compra_credito', $internalPurchase, $journalKey) +
       @($newTriggers | ForEach-Object {"TRIGGER:$_"})
   function JournalContents {
       return (Query 'SELECT request_key,fingerprint,SHA2(response_json,256) FROM documentos_compra_ediciones ORDER BY request_key') -join "`n"
   }
   function CommercialChecksums {
-      return (Query 'CHECKSUM TABLE documentos, documentos_listado_productos, documentos_pagos,
-          mst_mov_credito, mst_mov_credito_cuotas, mst_mov_credito_abonos, cnt_operaciones,
-          cnt_transacciones, inv_mst_producto_existencias, documentos_compra_aplicaciones') -join "`n"
+      $keys = [ordered]@{
+          documentos = 'orden'
+          documentos_listado_productos = 'id'
+          documentos_pagos = 'id'
+          mst_mov_credito = 'id'
+          mst_mov_credito_cuotas = 'id'
+          mst_mov_credito_abonos = 'id'
+          cnt_operaciones = 'id'
+          cnt_transacciones = 'cod_transaccion'
+          cnt_saldo_cuenta = 'cod_cuenta, anio'
+          cnt_saldo_grupo = 'cod_grupo, anio'
+          cnt_saldo_clases = 'cod_clase, anio'
+          inv_mst_producto = 'id'
+          inv_mst_producto_existencias = 'id'
+          documentos_compra_aplicaciones = 'id'
+          documentos_compra_datos_productos_aux = 'id'
+          documento_iva_retenciones = 'id'
+          resumen_iva_en_compra_y_venta = 'id'
+      }
+      foreach($table in $keys.Keys){
+          $rows = Query "SELECT * FROM $table ORDER BY $($keys[$table])"
+          "$table $(Fingerprint ($rows -join "`n"))"
+      }
   }
   function GrantJournal {
       Sql "GRANT SELECT, INSERT, UPDATE ON $db.documentos_compra_ediciones TO $runtime"
@@ -228,6 +265,9 @@ FROM (
       foreach($name in $newTriggers){Sql "DROP TRIGGER IF EXISTS $name"}
       # Restore the JSON view before the underlying view. Preserve existing direct grants via OR REPLACE.
       for($i=$names.Count-1;$i -ge 0;$i--){Sql $backup[$names[$i]]}
+      Sql $backup[$purchaseApplication]
+      Sql $backup[$purchaseWriter]
+      Sql 'DROP PROCEDURE IF EXISTS sp_registrar_compra_bloqueada'
       foreach($role in @($principal,$runtime)){
           $grantee = $role.Replace("'@'",'@')
           if((Query "SELECT COUNT(*) FROM mysql.procs_priv WHERE Db=DATABASE() AND Routine_name='reconstruir_cuotas_compra_credito' AND CONCAT(User,'@',Host)=$grantee") -ne '0'){
@@ -249,6 +289,7 @@ FROM (
       GrantJournal
       Sql $distribution
       Sql $registration
+      Sql $purchaseApply
       Sql $patch
       $after = Snapshot
       $actual = [ordered]@{}
@@ -278,7 +319,9 @@ FROM (
   Sql $journal
   GrantJournal
   Sql $distribution
-  # Simulated interruption after DDL already committed, before registration and compatibility.
+  Sql $registration
+  Sql $purchaseApply
+  # Simulated interruption after both application entry points were written and before compatibility.
   RestorePackage
   Write-Output 'Partial package restored with matching definitions, modes, order, definers and grants'
   InstallPackage
@@ -296,10 +339,12 @@ FROM (
       'SELECT ID FROM usuarios',
       'UPDATE inv_mst_producto_existencias SET cant_actual=0 WHERE id=0',
       'DELETE FROM documentos_compra_ediciones WHERE request_key=REPEAT(0,64)',
+      'CALL sp_registrar_compra_bloqueada(0,NULL,NULL,0,0,0,NULL,@r,@m)',
       'CREATE TABLE codex_denied (id INT)'
   )){
       "$statement;" | & "$dbbin/mariadb.exe" @runtimeClient $db 2> $runtimeError
-      if($LASTEXITCODE -eq 0 -or (Get-Content $runtimeError -Raw) -notmatch 'ERROR 1142'){
+      $denied = if($statement.StartsWith('CALL ')){'1370'}else{'1142'}
+      if($LASTEXITCODE -eq 0 -or (Get-Content $runtimeError -Raw) -notmatch "ERROR $denied"){
           throw "Runtime privileges were not denied as expected: $statement"
       }
   }
@@ -308,7 +353,7 @@ FROM (
   if($FullRegression){
       & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php')
   }else{
-      & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php') delta
+      & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php') purchase-cycle
   }
   if($LASTEXITCODE -ne 0){throw 'Integration failed'}
   $savedReceipts = JournalContents
@@ -319,7 +364,8 @@ FROM (
   if((JournalContents) -cne $savedReceipts -or (TableDdl 'documentos_compra_ediciones') -cne $savedJournalDdl){
       throw 'Populated journal data or DDL changed during restoration'
   }
-  if((CommercialChecksums) -cne $commercial){throw 'DDL restoration changed confirmed business data'}
+  $differences = @(Compare-Object $commercial @(CommercialChecksums) -CaseSensitive)
+  if($differences.Count){throw "DDL restoration changed confirmed business data: $($differences.InputObject -join ', ')"}
   Write-Output 'Populated journal, business data, restored catalog and grants matched'
 } finally {
  if(!$server.HasExited){

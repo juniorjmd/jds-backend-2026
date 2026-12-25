@@ -373,6 +373,11 @@ class VentasServiceTest
                     creditMovement: ['id' => 900, 'comprobante' => 777]
             );
             $service = new VentasService(new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(true), $repository);
+            $failingRepository = clone $repository;
+            $failingRepository->rebuildFails = true;
+            $failingService = new VentasService(
+                new Request('POST', [], [], [], []), new VentasServiceAuthContextStub(true), $failingRepository
+            );
 
             $result = $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-654');
 
@@ -394,12 +399,11 @@ class VentasServiceTest
                 }
             }
 
-            $repository->rebuildFails = true;
             try {
-                $service->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-excess');
+                $failingService->updatePurchaseCreditPayments(654, [['idMedioDePago' => 2, 'valorPagado' => 40000]], 6, 15, 'FEXT-1', 5, 8, '2026-04-06', 'edit-excess');
                 throw new \RuntimeException('The financial failure did not abort the transaction');
             } catch (\RuntimeException $error) {
-                if ($error->getCode() !== 422 || $repository->rollbacks !== 2) {
+                if ($error->getCode() !== 422 || $failingRepository->rollbacks !== 1) {
                     throw $error;
                 }
             }

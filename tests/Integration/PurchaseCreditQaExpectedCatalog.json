@@ -8,7 +8,7 @@
     "DEFINER"
   ],
   "TRIGGER:documentos_AFTER_UPDATE": [
-    "437e61b4f9fe550ca50be2ba31b81efdce8daa4180253bd4ec4a107b007b8e63",
+    "75f9a29a87eedcb854ca212b912024baf6b9aaa4d75dd1642f99587e8879a6c0",
     "codex_credit_definer@localhost",
     "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
     "utf8mb4",
@@ -24,7 +24,7 @@
     "DEFINER"
   ],
   "VIEW:vw_documentos_pagos": [
-    "f18c0a5226e016cdeefd061c46f7181fb625105e34531fb4aa69c1e0ba24a922",
+    "106e29990d8ef654db2590b1498420c14936178e63a7b9487aed7c76dc1560f9",
     "codex_credit_definer@localhost",
     "",
     "utf8mb4",
@@ -71,12 +71,44 @@
     "utf8mb4_unicode_520_ci",
     "BEFORE/INSERT/1"
   ],
+  "TRIGGER:documentos_BEFORE_UPDATE": [
+    "ac82e51de6860de9d70f9bfd9b34c643e757b98c9545743c39fbd4e7460ce520",
+    "codex_credit_definer@localhost",
+    "NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_general_ci",
+    "BEFORE/UPDATE/1"
+  ],
+  "PROCEDURE:sp_generar_movimientos_cuenta_inventario_compra": [
+    "e183a5b654a1d178cfe9e302ae4e87df6cdc324cbb8adcda80b5906ed7c22699",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "PROCEDURE:sp_aplicar_compra_idempotente": [
+    "e1cc90f99df5f0e17ad7d7e5f77d0e0e0f65c0074c7d97a378314a954f9183dd",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
+    "DEFINER"
+  ],
   "PROCEDURE:reconstruir_cuotas_compra_credito": [
     "3f10144b61c30ba01237b67408663234e2ec4e3e0dce111c699ce2338d6b0c9a",
     "codex_credit_definer@localhost",
     "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
     "utf8mb4",
     "utf8mb4_unicode_520_ci",
+    "DEFINER"
+  ],
+  "PROCEDURE:sp_registrar_compra_bloqueada": [
+    "37503511de86c8a8a039a363a29caf735051f89e3cf264a682178fd77bb70bc8",
+    "codex_credit_definer@localhost",
+    "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    "utf8mb4",
+    "utf8mb4_uca1400_ai_ci",
     "DEFINER"
   ],
   "TABLE:documentos_compra_ediciones": [

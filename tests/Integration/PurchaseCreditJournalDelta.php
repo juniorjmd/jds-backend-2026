@@ -145,16 +145,7 @@ $pdo->exec("INSERT INTO documentos (orden,tipoDocumentoFinal,establecimiento,caj
         campo_info_3,campo_auxiliar_2,campo_auxiliar_3)
     SELECT 602,2,1,1,CURDATE(),CURTIME(),2,1,30,30,idDocumentoFinal,2,30 FROM documentos WHERE orden=601;");
 $edit = fn () => $purchase->updatePurchaseCreditPayments(601, $payments, 2, 30, 'FX', 1, 1, '2026-12-23', 'fixture-edit');
-$before = businessSnapshot($pdo);
-try {
-    $edit();
-    throw new RuntimeException('Expected the inherited fresh edit failure in this replica');
-} catch (PDOException $error) {
-    expect((int) ($error->errorInfo[1] ?? 0) === 1442, 'Fresh edit failed with an unexpected SQL error');
-}
-expect(businessSnapshot($pdo) === $before, 'Fresh edit failure did not roll back');
-
-// Seed a historical receipt through the actual journal to isolate replay from the inherited editing trigger.
+// Replay a historical receipt for a legacy document with no detail lines.
 $document = json_decode($purchaseRepository->getDocumentObjectRow(601, true)['objeto'], true, 512, JSON_THROW_ON_ERROR);
 $edited = ['error' => 'ok', 'numdata' => 1, 'data' => ['documentoFinal' => $document]];
 $key = hash('sha256', 'fixture-edit');
@@ -162,7 +153,7 @@ $fingerprint = hash('sha256', json_encode([1, 601, 2, 30, 'FX', 1, 1, '2026-12-2
     PurchaseContentCanonicalizer::hash([], [], $payments),
 ], JSON_THROW_ON_ERROR));
 $purchaseRepository->beginTransaction();
-expect($purchaseRepository->claimPurchaseCreditRequest($key, $fingerprint) === null, 'Rollback left the edit key in use');
+expect($purchaseRepository->claimPurchaseCreditRequest($key, $fingerprint) === null, 'Fixture edit key is already in use');
 $purchaseRepository->savePurchaseCreditResponse($key, $edited);
 $purchaseRepository->commitTransaction();
 $before = businessSnapshot($pdo);
@@ -170,7 +161,7 @@ $pdo->exec('UPDATE rel_usuario_bodegas SET estado=0 WHERE id_usuario=1 AND id_bo
 assertDenied($edit, 403);
 $pdo->exec('UPDATE rel_usuario_bodegas SET estado=1 WHERE id_usuario=1 AND id_bodega=5');
 expect($edit() === $edited && businessSnapshot($pdo) === $before, 'Purchase edit replay changed data');
-echo "Purchase application and historical edit replay enforce current stock scope; fresh legacy edit SQL 1442 rolled back\n";
+echo "Purchase application and historical edit replay enforce current stock scope\n";
 
 $next = paymentDraft($runtime, $credit, 5, 1);
 closePayment($runtime, $next);

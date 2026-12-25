@@ -102,7 +102,8 @@ class VentasService
                     $payments
                 );
                 $repository->replaceDocumentPayments($documentOrder, $payments);
-                $repository->setPurchaseApplicationContext($documentOrder, $requestId, $contentHash, 1, $userId);
+                $revision = (int) ($application['revision'] ?? 0) + 1;
+                $repository->setPurchaseApplicationContext($documentOrder, $requestId, $contentHash, $revision, $userId);
                 try {
                     $repository->updatePurchaseCreditDocument($documentOrder);
                 } finally {
@@ -174,6 +175,7 @@ class VentasService
         // Older consumers may omit the key. Each valid edit then has its
         // own transaction; only an explicit key identifies a retry.
         $requestKey = $requestId === '' ? null : hash('sha256', $this->normalizeRequestId($requestId));
+        $applicationRequest = hash('sha256', 'compra_credito_edicion:' . ($requestKey ?? $this->normalizeRequestId('')));
         $fingerprint = $requestKey === null ? null : hash('sha256', json_encode([
             $userId, $documentOrder, $installments,
             $installmentDays, $externalInvoice, $supplierId, $establishmentId, $date,
@@ -207,14 +209,29 @@ class VentasService
             }
 
             [$linkedDocument, $creditMovement] = $this->requirePurchaseCreditLinks($documentLocked);
+            $payload = $repository->getPurchaseIdempotencyPayload($documentOrder);
+            $contentHash = PurchaseContentCanonicalizer::hash([
+                'campo_info_3' => $externalInvoice,
+                'cliente' => $supplierId,
+                'id_cliente' => $supplierId,
+                'establecimiento' => $establishmentId,
+                'fecha' => $date,
+                'num_cuotas' => $installments,
+                'num_dias_cuotas' => $installmentDays,
+            ] + ($payload['document'] ?? []), $payload['lines'] ?? [], $payments);
+            $revision = (int) ($application['revision'] ?? 0) + 1;
             $repository->replaceDocumentPayments($documentOrder, $payments);
-            $repository->updateEditedPurchaseCreditDocument(
-                $documentOrder,
-                $externalInvoice,
-                $supplierId,
-                $establishmentId,
-                $date
-            );
+            $repository->setPurchaseApplicationContext($documentOrder, $applicationRequest, $contentHash, $revision, $userId);
+            try {
+                $repository->updateEditedPurchaseCreditDocument($documentOrder, $externalInvoice, $supplierId, $establishmentId, $date);
+            } finally {
+                $repository->clearPurchaseApplicationContext();
+            }
+            $applied = $repository->getPurchaseApplicationByRequestId($applicationRequest);
+            if (($applied['estado'] ?? '') !== 'APLICADA' || (int) $applied['id_documento'] !== $documentOrder
+                || (string) $applied['content_hash'] !== $contentHash) {
+                throw new \RuntimeException('La edición no registró la aplicación solicitada', 409);
+            }
 
             $document = $this->requireDocumentRow($documentOrder);
             $repository->updateLinkedPurchaseAccountDocument(

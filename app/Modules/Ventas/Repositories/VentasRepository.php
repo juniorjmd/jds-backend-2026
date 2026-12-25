@@ -248,6 +248,14 @@ class VentasRepository extends BaseRepository
         int $installments = 0,
         int $installmentDays = 0
     ): int {
+        $purchase = $counterName === 'comprobante_cuentas_por_pagar';
+        $baseOrder = (int) ($document['orden'] ?? 0);
+        $initialPayment = $purchase ? $this->getPurchaseInitialPaymentTotal($baseOrder) : null;
+        $paymentParameters = $purchase
+            ? ['abonoDescuento' => $initialPayment, 'abonoBase' => $initialPayment]
+            : ['documentoDescuento' => $baseOrder, 'documentoBase' => $baseOrder];
+        $discount = $purchase ? ':abonoDescuento' : 'getIngresosByDoc(:documentoDescuento)';
+        $initial = $purchase ? ':abonoBase' : 'getIngresosByDoc(:documentoBase)';
         $this->execute(
             "INSERT INTO documentos (
                 tipoDocumentoFinal, establecimiento, caja, cantidadVendida, valorParcial, descuento, valorTotal,
@@ -255,8 +263,8 @@ class VentasRepository extends BaseRepository
                 campo_info_1, campo_info_2, campo_info_3, campo_auxiliar_2, campo_auxiliar_3
             ) VALUES (
                 getIdContadorByName(:contador), :establecimiento, :caja, 1, :valorParcial,
-                getIngresosByDoc(:documentoDescuento),
-                (CAST(:valorTotalBase AS DECIMAL(16,2)) - getIngresosByDoc(:documentoBase)),
+                {$discount},
+                (CAST(:valorTotalBase AS DECIMAL(16,2)) - {$initial}),
                 :fecha, :hora, :usuario, :codVendedor, :cliente, :vendedor, 0, 0,
                 'Comprobante', :label, :codigoDocumento, :cuotas, :plazos
             )",
@@ -266,8 +274,6 @@ class VentasRepository extends BaseRepository
                 'caja' => (int) ($document['caja'] ?? 0),
                 'valorParcial' => (string) ($document['valorTotal'] ?? '0'),
                 'valorTotalBase' => (string) ($document['valorTotal'] ?? '0'),
-                'documentoDescuento' => (int) ($document['orden'] ?? 0),
-                'documentoBase' => (int) ($document['orden'] ?? 0),
                 'fecha' => (string) ($document['fecha'] ?? date('Y-m-d')),
                 'hora' => (string) ($document['hora'] ?? date('H:i:s')),
                 'usuario' => (int) ($document['usuario'] ?? 0),
@@ -278,7 +284,7 @@ class VentasRepository extends BaseRepository
                 'codigoDocumento' => (string) ($document['idDocumentoFinal'] ?? ''),
                 'cuotas' => $installments,
                 'plazos' => $installmentDays,
-            ]
+            ] + $paymentParameters
         );
 
         return (int) $this->db->lastInsertId();
@@ -302,13 +308,14 @@ class VentasRepository extends BaseRepository
         int $installments,
         int $installmentDays
     ): bool {
+        $initial = $this->getPurchaseInitialPaymentTotal($documentOrder);
         return $this->execute(
             "UPDATE documentos
              SET valorParcial = :valorParcial,
                  establecimiento = :establecimiento,
                  fecha = :fecha,
-                 descuento = getIngresosByDoc(:documentoDescuento),
-                 valorTotal = (CAST(:valorTotalBase AS DECIMAL(16,2)) - getIngresosByDoc(:documentoBase)),
+                 descuento = :abonoDescuento,
+                 valorTotal = (CAST(:valorTotalBase AS DECIMAL(16,2)) - :abonoBase),
                  cliente = :cliente,
                  campo_auxiliar_2 = :cuotas,
                  campo_auxiliar_3 = :plazos
@@ -316,10 +323,10 @@ class VentasRepository extends BaseRepository
             [
                 'valorParcial' => (string) ($document['valorTotal'] ?? '0'),
                 'valorTotalBase' => (string) ($document['valorTotal'] ?? '0'),
-                'documentoDescuento' => $documentOrder,
+                'abonoDescuento' => $initial,
                 'establecimiento' => (int) ($document['establecimiento'] ?? 0),
                 'fecha' => (string) ($document['fecha'] ?? date('Y-m-d')),
-                'documentoBase' => $documentOrder,
+                'abonoBase' => $initial,
                 'cliente' => (int) ($document['cliente'] ?? 0),
                 'cuotas' => $installments,
                 'plazos' => $installmentDays,
@@ -347,7 +354,7 @@ class VentasRepository extends BaseRepository
             "UPDATE mst_mov_credito
              SET valorInicial = :valorInicial,
                  edicionCompra = 0,
-                 abonoInicial = getIngresosByDoc(:documentoBase),
+                 abonoInicial = :abonoInicial,
                  idTercero = :tercero,
                  cuotas = :cuotas,
                  plazos = :plazos,
@@ -355,7 +362,7 @@ class VentasRepository extends BaseRepository
              WHERE id = :movimiento",
             [
                 'valorInicial' => (string) ($document['valorTotal'] ?? '0'),
-                'documentoBase' => $documentOrder,
+                'abonoInicial' => $this->getPurchaseInitialPaymentTotal($documentOrder),
                 'tercero' => (int) ($document['cliente'] ?? 0),
                 'cuotas' => $installments,
                 'plazos' => $installmentDays,
@@ -363,6 +370,17 @@ class VentasRepository extends BaseRepository
                 'movimiento' => $movementId,
             ]
         );
+    }
+
+    private function getPurchaseInitialPaymentTotal(int $documentOrder): string
+    {
+        $row = $this->fetchOne(
+            "SELECT COALESCE(SUM(valorPagado), 0) AS total
+             FROM documentos_pagos
+             WHERE idDocumento = :documento AND movimiento = 'I' AND idMedioDePago > 0",
+            ['documento' => $documentOrder]
+        );
+        return (string) $row['total'];
     }
 
     public function rebuildPurchaseCreditInstallments(int $movementId): void
