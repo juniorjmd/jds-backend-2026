@@ -172,7 +172,7 @@ if (($argv[1] ?? '') === 'delta') {
     exit;
 }
 
-if (in_array($mode, ['purchase-cycle', 'purchase-worker'], true)) {
+if (in_array($mode, ['purchase-cycle', 'purchase-worker', 'purchase-contention'], true)) {
     require __DIR__ . '/PurchaseCreditApplicationCycle.php';
     exit;
 }

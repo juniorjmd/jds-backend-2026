@@ -66,6 +66,7 @@ class VentasRepositoryStub extends VentasRepository
     }
 
     public function beginTransaction(): bool { return true; }
+    public function beginPurchaseTransaction(): bool { return $this->beginTransaction(); }
     public function commitTransaction(): bool { $this->commits++; return true; }
     public function rollBackTransaction(): bool
     {
@@ -93,6 +94,7 @@ class VentasRepositoryStub extends VentasRepository
         return $this->documentRows[$documentOrder] ?? null;
     }
     public function getPurchaseWarehouseIds(int $documentOrder, int $establishmentId): array { return [1, 2]; }
+    public function lockPurchaseEstablishments(int $origin, int $destination = 0): void {}
     public function getPurchaseIdempotencyPayload(int $documentOrder): array
     {
         return [

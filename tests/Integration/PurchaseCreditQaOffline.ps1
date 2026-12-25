@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$DataDirectory,
     [Parameter(Mandatory)][string]$Php,
     [Parameter(Mandatory)][string]$PhpIni,
-    [switch]$FullRegression
+    [switch]$FullRegression,
+    [switch]$PurchaseContention
 )
 $ErrorActionPreference='Stop'
 $OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -29,8 +30,11 @@ function Sql([string]$text,[string]$schema=$db) {
   if($LASTEXITCODE -ne 0){throw "SQL failed ($LASTEXITCODE)"}
 }
 try {
- Start-Sleep -Seconds 2
- $id=& "$dbbin/mariadb.exe" @client -e 'SELECT @@datadir,@@skip_networking,VERSION()'
+ for($attempt=0;$attempt -lt 40;$attempt++){
+     $id=& "$dbbin/mariadb.exe" @client -e 'SELECT @@datadir,@@skip_networking,VERSION()' 2>$null
+     if($LASTEXITCODE -eq 0 -or $server.HasExited){break}
+     Start-Sleep -Milliseconds 250
+ }
  if($LASTEXITCODE -ne 0 -or $id -notmatch 'orq4-mariadb-offline.*\s1\s11\.5\.2'){throw 'Unexpected target'}
   & "$dbbin/mariadb.exe" @client -e "DROP USER IF EXISTS $principal, $runtime; DROP DATABASE IF EXISTS $db; CREATE DATABASE $db COLLATE utf8mb4_unicode_ci; SET GLOBAL automatic_sp_privileges=0"
   if($LASTEXITCODE -ne 0){throw 'Fixture database creation failed'}
@@ -325,11 +329,13 @@ FROM (
   RestorePackage
   Write-Output 'Partial package restored with matching definitions, modes, order, definers and grants'
   InstallPackage
-  $installed = Snapshot
-  RestorePackage
-  Write-Output 'Complete package restored with matching definitions, modes, order, definers and grants'
-  InstallPackage
-  if((Snapshot) -cne $installed){throw 'Full install does not reproduce its catalog'}
+  if(!$PurchaseContention) {
+      $installed = Snapshot
+      RestorePackage
+      Write-Output 'Complete package restored with matching definitions, modes, order, definers and grants'
+      InstallPackage
+      if((Snapshot) -cne $installed){throw 'Full install does not reproduce its catalog'}
+  }
   $runtimeClient = $client.Clone()
   $runtimeClient[[array]::IndexOf($runtimeClient,'root')]='codex_credit_runtime'
   $runtimeError=Join-Path $data 'codex006-runtime.err'
@@ -352,6 +358,8 @@ FROM (
   Sql (Get-Content (Join-Path $PSScriptRoot 'PurchaseCreditQaSeed.sql') -Raw)
   if($FullRegression){
       & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php')
+  }elseif($PurchaseContention){
+      & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php') purchase-contention
   }else{
       & $Php -c $PhpIni (Join-Path $PSScriptRoot 'PurchaseCreditQaPaths.php') purchase-cycle
   }

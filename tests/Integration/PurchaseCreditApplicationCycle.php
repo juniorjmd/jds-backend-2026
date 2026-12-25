@@ -19,9 +19,9 @@ function initialPayments(string $transfer, string $card): array
     ];
 }
 
-function closePurchase(VentasService $service): array
+function closePurchase(VentasService $service, int $order = 701, string $key = 'purchase-cycle'): array
 {
-    return $service->assignPurchaseCreditPayments(701, initialPayments('2.25', '1.50'), 2, 30, 'purchase-cycle');
+    return $service->assignPurchaseCreditPayments($order, initialPayments('2.25', '1.50'), 2, 30, $key);
 }
 
 function editPurchase(VentasService $service, int $order = 801, string $key = 'edit-cycle', string $transfer = '4.50'): array
@@ -52,15 +52,16 @@ function purchaseFailure(callable $operation, int $expected): void
     throw new RuntimeException("Expected purchase rejection $expected");
 }
 
-function runPurchaseWriters(PDO $admin, int $order, string $action): array
+function runPurchaseWriters(PDO $admin, int $order, string $action, ?int $secondOrder = null): array
 {
     $workers = [];
+    $orders = [$order, $secondOrder ?? $order];
     $admin->beginTransaction();
     try {
-        $admin->query("SELECT orden FROM documentos WHERE orden=$order FOR UPDATE")->closeCursor();
-        for ($i = 0; $i < 2; ++$i) {
+        $admin->query('SELECT orden FROM documentos WHERE orden IN (' . implode(',', $orders) . ') ORDER BY orden FOR UPDATE')->closeCursor();
+        foreach ($orders as $workerOrder) {
             $process = proc_open([PHP_BINARY, '-c', php_ini_loaded_file(), __DIR__ . '/PurchaseCreditQaPaths.php',
-                'purchase-worker', $action],
+                'purchase-worker', $action, (string) $workerOrder],
                 [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
             expect(is_resource($process), 'Purchase worker could not start');
             fclose($pipes[0]);
@@ -82,7 +83,7 @@ function runPurchaseWriters(PDO $admin, int $order, string $action): array
             expect($output !== '' && $error === '', "Purchase worker failed: $error $output");
             $results[] = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
         }
-        expect($waiting === 2, 'Both purchase writers must wait on the same document');
+        expect($waiting === 2, 'Both purchase writers must reach the held document rows');
         return $results;
     } finally {
         if ($admin->inTransaction()) {
@@ -137,8 +138,17 @@ function assertPurchaseCredit(PDO $admin, int $credit, float $initial, float $pa
 
 if ($mode === 'purchase-worker') {
     $service = cycleService($pdo, $db);
-    $result = $argv[2] === 'open' ? closePurchase($service) : editPurchase($service);
+    $result = match ($argv[2]) {
+        'open' => closePurchase($service),
+        'distinct' => closePurchase($service, (int) $argv[3], 'contention-' . $argv[3]),
+        default => editPurchase($service),
+    };
     echo json_encode($result, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+    return;
+}
+
+if ($mode === 'purchase-contention') {
+    require __DIR__ . '/PurchaseCreditContention.php';
     return;
 }
 

@@ -15,6 +15,14 @@ class VentasRepository extends BaseRepository
         return parent::beginTransaction();
     }
 
+    public function beginPurchaseTransaction(): bool
+    {
+        // Same-document writers still serialize on the document row. Avoid gap locks
+        // between different documents when replacing an empty set of payment rows.
+        $this->connection()->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+        return $this->beginTransaction();
+    }
+
     public function commitTransaction(): bool
     {
         return parent::commit();
@@ -31,6 +39,17 @@ class VentasRepository extends BaseRepository
             'SELECT * FROM documentos WHERE orden = :documento LIMIT 1 FOR UPDATE',
             ['documento' => $documentOrder]
         );
+    }
+
+    public function lockPurchaseEstablishments(int $origin, int $destination = 0): void
+    {
+        $ids = $destination > 0 && $destination !== $origin ? [$origin, $destination] : [$origin];
+        sort($ids, SORT_NUMERIC);
+        foreach ($ids as $id) {
+            if ($this->fetchOne('SELECT id FROM establecimiento WHERE id = :id FOR UPDATE', ['id' => $id]) === null) {
+                throw new \RuntimeException('Establecimiento de compra no disponible', 403);
+            }
+        }
     }
 
     public function getPurchaseWarehouseIds(int $documentOrder, int $establishmentId): array
